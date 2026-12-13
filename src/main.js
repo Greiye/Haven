@@ -1528,7 +1528,7 @@ let started = false, last = performance.now(), fpsAcc = 0, fpsN = 0, fps = 60, s
 const _snap = new THREE.Vector3();
 let lowN = 0, highN = 0;
 function adaptScale() { // dynamic resolution: trade pixels for frame rate, recover when there is headroom
-  if (document.hidden) return;
+  if (document.hidden || window.__profNoAdapt) return;
   if (fps < 40) { lowN++; highN = 0; } else if (fps > 57) { highN++; lowN = 0; } else { lowN = highN = 0; }
   if (lowN >= 4 && renderScale > 0.55) { renderScale = Math.max(0.55, renderScale - 0.1); resizeComposer(); lowN = 0; }
   else if (highN >= 24 && renderScale < 1) { renderScale = Math.min(1, renderScale + 0.05); resizeComposer(); highN = 0; }
@@ -1609,4 +1609,255 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   const hadController = !!navigator.serviceWorker.controller; let reloaded = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController && !reloaded && !started) { reloaded = true; location.reload(); } });
   addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
+}
+
+// ---------------------------------------------------------------- profiler (P key / PERF button, window.__prof)
+/* ---- Haven profiler: FPS, frame/CPU/GPU time, draw calls, per-pass GPU split, per-area stats, feature A/B ---- */
+{
+const P_gl=renderer.getContext(), P_tq=P_gl.getExtension("EXT_disjoint_timer_query_webgl2");
+const P_pool=[], P_pending=[], P_stack=[];
+let P_cur=null, P_act=null, P_lastT=0, P_hooked=false, P_feats=null, P_fogOn=true, P_trees=[];
+const P_hist=[]; // {ft,cpu,gpu}
+const P_HN=240;
+const P_live={ft:[],cpu:[],gpu:[],calls:0,tris:0,pts:0,segs:{}};
+const P_area=new Map();
+let P_bench=null; // {queue,feat,phase,n,base:[],off:[]}
+const P_results={};
+renderer.info.autoReset=!1;
+
+function P_qBegin(l){if(!P_tq||!P_cur)return;const q=P_pool.pop()||P_gl.createQuery();P_gl.beginQuery(P_tq.TIME_ELAPSED_EXT,q);P_act={q,l}}
+function P_qEnd(){if(!P_act)return;P_gl.endQuery(P_tq.TIME_ELAPSED_EXT);P_cur.segs.push(P_act);P_act=null}
+function P_push(l){P_qEnd();P_stack.push(l);P_qBegin(l)}
+function P_pop(){P_qEnd();P_stack.pop();P_stack.length&&P_qBegin(P_stack[P_stack.length-1])}
+function P_wrap(o,k,label){const f=o[k];if(!f||f.__pw)return;const w=function(...a){P_push(typeof label=="function"?label(this):label);try{return f.apply(this,a)}finally{P_pop()}};w.__pw=1;o[k]=w}
+function P_passLabel(p){return p===aoPass?"GTAO":p===godPass?"Sun shafts":p===bloom?"Bloom":p===gradePass?"Grade":p instanceof RenderPass?"Scene":p instanceof OutputPass?"Tonemap/output":p instanceof SMAAPass?"SMAA":"Pass"}
+
+const P_cr=EffectComposer.prototype.render;
+EffectComposer.prototype.render=function(dt){for(const p of this.passes)p.__pw||(P_wrap(p,"render",P_passLabel),p.__pw=1);return P_cr.call(this,dt)};
+
+function P_lazy(){
+  if(P_hooked||!window.__ready)return;P_hooked=!0;
+  P_wrap(renderer.shadowMap,"render","Shadows");
+  water&&P_wrap(water,"onBeforeRender","Water reflection");
+  scene.traverse(o=>{o.isInstancedMesh&&P_trees.push(o)});
+  const vis=o=>({get:()=>!!o&&o.visible,set:v=>{o&&(o.visible=v)},avail:()=>!!o});
+  const pass=g=>({get:()=>!!g()&&g().enabled,set:v=>{g()&&(g().enabled=v)},avail:()=>!!g()});
+  P_feats=[
+    {id:"shadows",n:"Shadows",get:()=>sun.castShadow,set:v=>{sun.castShadow=v},avail:()=>!0},
+    {id:"bloom",n:"Bloom",...pass(()=>bloom)},
+    {id:"ao",n:"GTAO",...pass(()=>aoPass)},
+    {id:"rays",n:"Sun shafts",...pass(()=>godPass)},
+    {id:"grade",n:"Grade pass",...pass(()=>gradePass)},
+    {id:"fog",n:"Fog",get:()=>P_fogOn,set:v=>{P_fogOn=v;scene.traverse(o=>{(Array.isArray(o.material)?o.material:[o.material]).forEach(m=>{if(!m)return;m.__fog0===void 0&&(m.__fog0=!!m.fog);m.__fog0&&m.fog!==v&&(m.fog=v,m.needsUpdate=!0)})})},avail:()=>!0},
+    {id:"clouds",n:"Clouds",...vis(clouds)},
+    {id:"grass",n:"Grass",...vis(grass)},
+    {id:"trees",n:"Trees & plants",get:()=>P_trees.length&&P_trees[0].visible,set:v=>P_trees.forEach(o=>o.visible=v),avail:()=>P_trees.length>0},
+    {id:"water",n:"Water reflection",...vis(water)},
+    {id:"people",n:"Townsfolk",get:()=>!!people&&people.meshes[0].visible,set:v=>people&&people.meshes.forEach(m=>m.visible=v),avail:()=>!!people},
+  ];
+  P_build();
+}
+
+// wrap the frame function
+const P_frame=step;
+step=function(i){
+  P_lazy();
+  const ft=P_lastT?i-P_lastT:0;P_lastT=i;
+  renderer.info.reset();
+  P_cur={segs:[],ft,cpu:0,calls:0,tris:0,pts:0,area:started?zoneOf(player.pos)[0]:"(title)",tag:P_bench?P_bench.phase:null};
+  const t0=performance.now();
+  P_frame(i);
+  P_cur.cpu=performance.now()-t0;
+  P_qEnd();P_stack.length=0;
+  const r=renderer.info.render;P_cur.calls=r.calls;P_cur.tris=r.triangles;P_cur.pts=r.points;
+  P_pending.push(P_cur);P_cur=null;
+  P_resolve();
+  P_benchStep();
+  P_draw();
+};
+
+function P_resolve(){
+  const dis=P_tq?P_gl.getParameter(P_tq.GPU_DISJOINT_EXT):!1;
+  while(P_pending.length){
+    const f=P_pending[0];
+    if(P_tq&&!dis&&f.segs.length&&!P_gl.getQueryParameter(f.segs[f.segs.length-1].q,P_gl.QUERY_RESULT_AVAILABLE)&&P_pending.length<12)break;
+    P_pending.shift();
+    let gpu=null;const seg={};
+    if(P_tq&&f.segs.length){
+      let ok=!dis;
+      if(ok)gpu=0;
+      for(const s of f.segs){
+        if(ok){if(!P_gl.getQueryParameter(s.q,P_gl.QUERY_RESULT_AVAILABLE)){ok=!1;gpu=null}else{const ms=P_gl.getQueryParameter(s.q,P_gl.QUERY_RESULT)/1e6;seg[s.l]=(seg[s.l]||0)+ms;gpu+=ms}}
+        P_pool.push(s.q);
+      }
+      if(!ok)gpu=null;
+    }
+    f.gpu=gpu;f.seg=gpu==null?null:seg;
+    P_consume(f);
+  }
+}
+
+function P_consume(f){
+  if(f.ft>0&&f.ft<5000){
+    P_hist.push(f);P_hist.length>P_HN&&P_hist.shift();
+    if(started&&!P_bench){
+      let a=P_area.get(f.area);a||P_area.set(f.area,a={n:0,ft:[],cpu:0,gpu:0,gn:0,calls:0,tris:0});
+      a.n++;a.ft.push(f.ft);a.ft.length>3000&&a.ft.shift();a.cpu+=f.cpu;a.calls+=f.calls;a.tris+=f.tris;f.gpu!=null&&(a.gpu+=f.gpu,a.gn++);
+    }
+  }
+  if(P_bench&&f.tag&&(f.tag==="base"||f.tag==="off"))P_bench[f.tag].push(f);
+  if(f.seg)for(const k in f.seg)P_live.segs[k]=(P_live.segs[k]??f.seg[k])*.9+f.seg[k]*.1;
+}
+
+const P_med=a=>{if(!a.length)return NaN;const s=[...a].sort((x,y)=>x-y);return s[s.length>>1]};
+const P_pct=(a,p)=>{if(!a.length)return NaN;const s=[...a].sort((x,y)=>x-y);return s[Math.min(s.length-1,Math.floor(s.length*p))]};
+const P_avg=a=>a.length?a.reduce((x,y)=>x+y,0)/a.length:NaN;
+
+// ---- A/B benchmark ----
+let P_WARM=24,P_N=90;
+function P_runBench(ids){
+  if(P_bench)return;
+  const q=ids.filter(id=>{const f=P_feats.find(x=>x.id===id);return f&&f.avail()&&f.get()});
+  if(!q.length)return;
+  P_bench={queue:q,feat:null,phase:null,n:0,base:[],off:[],lockWas:!!window.__profNoAdapt};
+  window.__profNoAdapt=!0;P_next();
+}
+function P_next(){
+  const b=P_bench;b.feat=b.queue.shift();b.base=[];b.off=[];b.phase="warm0";b.n=0;
+  if(!b.feat){window.__profNoAdapt=b.lockWas;P_bench=null;P_ui();return}
+  P_ui();
+}
+function P_benchStep(){
+  const b=P_bench;if(!b)return;b.n++;
+  const f=P_feats.find(x=>x.id===b.feat);
+  if(b.phase==="warm0"&&b.n>=P_WARM){b.phase="base";b.n=0}
+  else if(b.phase==="base"&&b.n>=P_N){b.phase="drain0";b.n=0}
+  else if(b.phase==="drain0"&&b.n>=8){f.set(!1);b.phase="warm1";b.n=0}
+  else if(b.phase==="warm1"&&b.n>=P_WARM){b.phase="off";b.n=0}
+  else if(b.phase==="off"&&b.n>=P_N){b.phase="drain1";b.n=0}
+  else if(b.phase==="drain1"&&b.n>=8){
+    f.set(!0);
+    const g=a=>a.map(x=>x.gpu).filter(x=>x!=null);
+    const s=k=>({ft:P_med(b[k].map(x=>x.ft)),cpu:P_med(b[k].map(x=>x.cpu)),gpu:P_med(g(b[k])),calls:P_med(b[k].map(x=>x.calls)),tris:P_med(b[k].map(x=>x.tris))});
+    P_results[b.feat]={on:s("base"),off:s("off"),area:started?zoneOf(player.pos)[0]:"(title)",q:$("quality").value,res:`${canvas.width}x${canvas.height}`};
+    P_next();
+  }
+}
+
+// ---- UI ----
+const P_css=document.createElement("style");
+P_css.textContent=`
+#prof{position:fixed;z-index:7;left:max(12px,env(safe-area-inset-left,0px));top:calc(12px + env(safe-area-inset-top,0px));width:min(380px,calc(100vw - 24px));max-height:calc(100dvh - 120px);overflow:auto;
+ background:rgba(10,13,15,.86);border:1px solid var(--line);border-radius:8px;font:11px/1.45 var(--mono);color:var(--text);font-variant-numeric:tabular-nums;pointer-events:auto;-webkit-user-select:text;user-select:text;backdrop-filter:blur(6px)}
+body.touch #prof{top:calc(64px + env(safe-area-inset-top,0px))}
+#prof header{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--line);position:sticky;top:0;background:rgba(10,13,15,.95)}
+#prof header b{color:var(--gold);letter-spacing:.16em;font-weight:600}
+#prof header span{color:var(--muted);flex:1}
+#prof button{font:11px var(--mono);padding:3px 8px;border-radius:4px;cursor:pointer}
+#prof button:disabled{opacity:.45;cursor:default}
+#prof section{padding:8px 10px;border-bottom:1px solid var(--line)}
+#prof h4{margin:0 0 6px;font:600 10px var(--mono);letter-spacing:.14em;text-transform:uppercase;color:var(--muted);display:flex;justify-content:space-between;align-items:center}
+#prof .kv{display:grid;grid-template-columns:repeat(3,1fr);gap:4px 8px}
+#prof .kv div{display:flex;flex-direction:column}
+#prof .kv i{font-style:normal;color:var(--muted);font-size:10px}
+#prof .kv em{font-style:normal;font-size:13px}
+#prof canvas{width:100%;height:64px;display:block}
+#prof table{width:100%;border-collapse:collapse}
+#prof td,#prof th{padding:2px 2px;text-align:right;white-space:nowrap}
+#prof th{color:var(--muted);font-weight:400;font-size:10px}
+#prof td:first-child,#prof th:first-child{text-align:left}
+#prof .bar{height:6px;background:var(--sea);border-radius:2px;display:inline-block;vertical-align:middle;margin-right:6px}
+#prof .sv{color:#8fd18f}#prof .ng{color:#e08a7a}
+#prof label{display:flex;align-items:center;gap:6px;cursor:pointer}
+#prof input[type=checkbox]{accent-color:var(--gold);margin:0}
+#prof .note{color:var(--muted);font-size:10px;margin-top:4px}
+#bProf{left:calc(max(14px,env(safe-area-inset-left,0px)) + 54px);top:calc(12px + env(safe-area-inset-top,0px));width:44px;height:44px;font-size:11px}
+`;
+document.head.appendChild(P_css);
+const P_el=document.createElement("div");P_el.id="prof";P_el.hidden=!0;document.body.appendChild(P_el);
+{const b=document.createElement("button");b.className="tbtn";b.id="bProf";b.textContent="PERF";b.setAttribute("aria-label","Profiler");$("touchui").appendChild(b);b.addEventListener("click",()=>P_toggle())}
+let P_open=!1;
+function P_toggle(v=!P_open){P_open=v;P_el.hidden=!v;if(v){P_build();document.pointerLockElement&&document.exitPointerLock?.()}try{localStorage.setItem("haven-prof",v?"1":"0")}catch{}}
+addEventListener("keydown",e=>{e.code==="KeyP"&&!e.repeat&&P_toggle()});
+try{localStorage.getItem("haven-prof")==="1"&&(P_open=!0,P_el.hidden=!1)}catch{}
+
+function P_build(){
+  const ext=P_tq?"GPU timer: EXT_disjoint_timer_query_webgl2":"GPU timer unavailable";
+  P_el.innerHTML=`<header><b>PROFILER</b><span title="${ext}">${P_tq?"GPU timer on":"no GPU timer"}</span><button data-a="copy">Copy JSON</button><button data-a="close" aria-label="Close">&times;</button></header>
+<section><div class="kv">
+<div><i>FPS</i><em id="pf-fps">-</em></div><div><i>Frame ms</i><em id="pf-ft">-</em></div><div><i>1% high ms</i><em id="pf-p99">-</em></div>
+<div><i>CPU ms</i><em id="pf-cpu">-</em></div><div><i>GPU ms</i><em id="pf-gpu">-</em></div><div><i>Draw calls</i><em id="pf-calls">-</em></div>
+<div><i>Triangles</i><em id="pf-tris">-</em></div><div><i>Points</i><em id="pf-pts">-</em></div><div><i>Programs</i><em id="pf-prog">-</em></div>
+<div><i>Geometries</i><em id="pf-geo">-</em></div><div><i>Textures</i><em id="pf-tex">-</em></div><div><i>Render size</i><em id="pf-res">-</em></div>
+</div><canvas id="pf-g" width="640" height="128"></canvas><div class="note">gold: frame interval · teal: GPU · lines at 16.7 / 33.3 ms</div></section>
+<section><h4>GPU time by pass</h4><table id="pf-seg"></table>${P_tq?"":`<div class="note">Needs EXT_disjoint_timer_query_webgl2 (Chrome/Edge desktop; often off in Safari/Firefox).</div>`}</section>
+<section><h4>Feature cost <button data-a="all">Measure all</button></h4><table id="pf-feat"></table>
+<div class="note">Run = ${P_N} frames on vs ${P_N} frames off (median), adaptive resolution locked. Stand still while it runs. Saving = on − off.</div></section>
+<section><h4>Per area <button data-a="reset">Reset</button></h4><table id="pf-area"></table></section>
+<section><label><input type="checkbox" id="pf-lock" ${window.__profNoAdapt?"checked":""}> Lock adaptive resolution (now <span id="pf-ri"></span>)</label><div class="note">P toggles this panel. Opening it releases the mouse; drag to look, click the scene to recapture.</div></section>`;
+  P_el.onclick=e=>{const a=e.target.closest("button")?.dataset.a;if(!a)return;
+    if(a==="close")P_toggle(!1);
+    else if(a==="all")P_runBench(P_feats.map(f=>f.id));
+    else if(a==="reset"){P_area.clear();P_ui()}
+    else if(a==="copy")P_copy(e.target);
+    else if(a.startsWith("m:"))P_runBench([a.slice(2)]);
+  };
+  P_el.onchange=e=>{const t=e.target;if(t.id==="pf-lock")window.__profNoAdapt=t.checked;else if(t.dataset.f){const f=P_feats.find(x=>x.id===t.dataset.f);f&&f.set(t.checked)}};
+  P_el.onkeydown=e=>e.stopPropagation();
+  P_ui();
+}
+
+const P_fmt=(v,d=1)=>v==null||isNaN(v)?"-":v.toFixed(d);
+const P_k=v=>v==null||isNaN(v)?"-":v>=1e6?(v/1e6).toFixed(2)+"M":v>=1e3?(v/1e3).toFixed(1)+"k":String(Math.round(v));
+function P_dl(a,b,fn,d=2,unit=""){if(a==null||b==null||isNaN(a)||isNaN(b))return"-";const v=a-b;return`<span class="${v>0.05?"sv":v<-0.05?"ng":""}">${v>0?"−":"+"}${fn?fn(Math.abs(v)):Math.abs(v).toFixed(d)}${unit}</span>`}
+
+function P_ui(){
+  if(!P_open||!P_feats)return;
+  const ft=document.getElementById("pf-feat");
+  if(ft){
+    ft.innerHTML=`<tr><th>feature</th><th>GPU</th><th>frame</th><th>calls</th><th>tris</th><th></th></tr>`+P_feats.map(f=>{
+      const av=f.avail(),r=P_results[f.id],run=P_bench&&P_bench.feat===f.id,queued=P_bench&&P_bench.queue.includes(f.id);
+      return`<tr><td><label><input type="checkbox" data-f="${f.id}" ${f.get()?"checked":""} ${av&&!P_bench?"":"disabled"}>${f.n}</label></td>
+<td>${r?P_dl(r.on.gpu,r.off.gpu,null,2):"-"}</td><td>${r?P_dl(r.on.ft,r.off.ft,null,1):"-"}</td><td>${r?P_dl(r.on.calls,r.off.calls,P_k):"-"}</td><td>${r?P_dl(r.on.tris,r.off.tris,P_k):"-"}</td>
+<td>${av?run?`<em style="font-style:normal;color:var(--gold)">${P_bench.phase.replace(/\d/,"")}</em>`:queued?"queued":`<button data-a="m:${f.id}" ${P_bench||!f.get()?"disabled":""}>Run</button>`:`<span style="color:var(--muted)">n/a</span>`}</td></tr>`}).join("");
+    const all=P_el.querySelector('[data-a="all"]');all&&(all.disabled=!!P_bench);
+  }
+  const at=document.getElementById("pf-area");
+  if(at){
+    const rows=[...P_area.entries()].sort((a,b)=>b[1].n-a[1].n);
+    at.innerHTML=`<tr><th>area</th><th>frames</th><th>avg ms</th><th>p95</th><th>GPU</th><th>calls</th><th>tris</th></tr>`+(rows.length?rows.map(([k,a])=>`<tr><td>${k}</td><td>${a.n}</td><td>${P_fmt(P_avg(a.ft))}</td><td>${P_fmt(P_pct(a.ft,.95))}</td><td>${a.gn?P_fmt(a.gpu/a.gn,2):"-"}</td><td>${P_k(a.calls/a.n)}</td><td>${P_k(a.tris/a.n)}</td></tr>`).join(""):`<tr><td colspan="7" style="color:var(--muted)">Walk around (1–5 to travel) to fill this in.</td></tr>`);
+  }
+}
+
+let P_uiT=0;
+function P_draw(){
+  if(!P_open)return;
+  const now=performance.now();if(now-P_uiT<250){P_graph();return}P_uiT=now;
+  const h=P_hist.slice(-120),fts=h.map(x=>x.ft),g=h.map(x=>x.gpu).filter(x=>x!=null),last=P_hist[P_hist.length-1];
+  const set=(id,v)=>{const e=document.getElementById(id);e&&(e.textContent=v)};
+  const mft=P_avg(fts);
+  set("pf-fps",P_fmt(1e3/mft,0));set("pf-ft",P_fmt(mft,2));set("pf-p99",P_fmt(P_pct(fts,.99),1));
+  set("pf-cpu",P_fmt(P_avg(h.map(x=>x.cpu)),2));set("pf-gpu",g.length?P_fmt(P_avg(g),2):"n/a");
+  if(last){set("pf-calls",P_k(last.calls));set("pf-tris",P_k(last.tris));set("pf-pts",P_k(last.pts))}
+  set("pf-prog",String(renderer.info.programs?renderer.info.programs.length:"-"));set("pf-geo",String(renderer.info.memory.geometries));set("pf-tex",String(renderer.info.memory.textures));
+  set("pf-res",`${canvas.width}×${canvas.height}`);set("pf-ri",`${Math.round(renderScale*100)}% · DPR ${renderer.getPixelRatio().toFixed(2)}`);
+  const st=document.getElementById("pf-seg");
+  if(st){const ks=Object.entries(P_live.segs).sort((a,b)=>b[1]-a[1]),tot=ks.reduce((s,x)=>s+x[1],0)||1;
+    st.innerHTML=ks.length?ks.map(([k,v])=>`<tr><td><span class="bar" style="width:${Math.max(2,v/tot*110)|0}px"></span>${k}</td><td>${v.toFixed(2)} ms</td><td>${(v/tot*100).toFixed(0)}%</td></tr>`).join(""):`<tr><td style="color:var(--muted)">${P_tq?"waiting for results…":"n/a"}</td></tr>`}
+  P_ui();P_graph();
+}
+function P_graph(){
+  const c=document.getElementById("pf-g");if(!c)return;const x=c.getContext("2d"),W=c.width,H=c.height,mx=50;
+  x.clearRect(0,0,W,H);x.strokeStyle="rgba(226,214,186,.22)";x.lineWidth=1;
+  for(const y of[16.7,33.3]){const py=H-y/mx*H;x.beginPath();x.moveTo(0,py);x.lineTo(W,py);x.stroke()}
+  const line=(k,col)=>{x.strokeStyle=col;x.lineWidth=2;x.beginPath();let s=!1;P_hist.forEach((f,i)=>{const v=f[k];if(v==null){s=!1;return}const px=i/(P_HN-1)*W,py=H-Math.min(v,mx)/mx*H;s?x.lineTo(px,py):x.moveTo(px,py);s=!0});x.stroke()};
+  line("ft","#d9b46a");line("gpu","#6fb7b3");
+}
+function P_report(){
+  const area={};for(const[k,a]of P_area)area[k]={frames:a.n,avgMs:+P_avg(a.ft).toFixed(2),p95Ms:+P_pct(a.ft,.95).toFixed(2),gpuMs:a.gn?+(a.gpu/a.gn).toFixed(3):null,cpuMs:+(a.cpu/a.n).toFixed(3),calls:Math.round(a.calls/a.n),tris:Math.round(a.tris/a.n)};
+  return{ua:navigator.userAgent,gpu:(()=>{const d=P_gl.getExtension("WEBGL_debug_renderer_info");return d?P_gl.getParameter(d.UNMASKED_RENDERER_WEBGL):null})(),timer:!!P_tq,quality:$("quality").value,render:`${canvas.width}x${canvas.height}`,resScale:renderScale,passesMs:Object.fromEntries(Object.entries(P_live.segs).map(([k,v])=>[k,+v.toFixed(3)])),features:P_results,areas:area};
+}
+function P_copy(btn){const s=JSON.stringify(P_report(),null,2);const done=()=>{btn.textContent="Copied";setTimeout(()=>btn.textContent="Copy JSON",1200)};
+  (navigator.clipboard?.writeText?navigator.clipboard.writeText(s):Promise.reject()).then(done,()=>{const t=document.createElement("textarea");t.value=s;document.body.appendChild(t);t.select();try{document.execCommand("copy");done()}catch{}t.remove()})}
+window.__prof={report:P_report,measure:ids=>P_runBench(ids||P_feats.map(f=>f.id)),get busy(){return!!P_bench},get features(){return P_feats&&P_feats.map(f=>({id:f.id,on:f.get(),avail:f.avail()}))},set:(id,v)=>P_feats.find(f=>f.id===id)?.set(v),toggle:P_toggle,frames:(w,n)=>{P_WARM=w;P_N=n}};
 }
