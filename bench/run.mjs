@@ -31,8 +31,11 @@ export const SCENES = [
   { id: 'market-square', place: 2, tod: 0.79, pan: 0.15 },
   { id: 'mirror-pond', place: 3, tod: 0.79, pan: 0.15 },
   { id: 'dock-end', place: 4, tod: 0.79, pan: 0.15 },
-  { id: 'market-noon', place: 2, tod: 0.45, pan: 0.15 },
   { id: 'market-night', place: 2, tod: 0.97, pan: 0.15 },
+];
+// Not in the default set (each frame costs seconds in software rendering), run with --scenes:
+export const EXTRA_SCENES = [
+  { id: 'market-noon', place: 2, tod: 0.45, pan: 0.15 },
   { id: 'market-walk', place: 2, tod: 0.79, walk: 'KeyW' },
 ];
 
@@ -85,15 +88,15 @@ async function main() {
     quality: args.quality || env.quality || 'low',
     width: +(args.width || env.width || 640),
     height: +(args.height || env.height || 360),
-    warmup: +(args.warmup || env.warmup || 20),
-    frames: +(args.frames || env.frames || 90),
-    rounds: +(args.rounds || env.rounds || 3),
+    warmup: +(args.warmup || env.warmup || 2),
+    frames: +(args.frames || env.frames || 6),
+    rounds: +(args.rounds || env.rounds || 2),
     seed: +(args.seed || env.seed || 1337),
   };
   const tol = { p50: 0.35, p95: 0.5, minMs: 4, ...(budget?.tolerance || {}) };
   const wanted = args.scenes ? new Set(args.scenes.split(',').map((s) => s.trim())) : null;
-  const scenes = SCENES.filter((s) => !wanted || wanted.has(s.id));
-  if (!scenes.length) throw new Error(`No scenes match --scenes ${args.scenes}. Known: ${SCENES.map((s) => s.id).join(', ')}`);
+  const scenes = wanted ? [...SCENES, ...EXTRA_SCENES].filter((s) => wanted.has(s.id)) : SCENES;
+  if (!scenes.length) throw new Error(`No scenes match --scenes ${args.scenes}. Known: ${[...SCENES, ...EXTRA_SCENES].map((s) => s.id).join(', ')}`);
   if (!existsSync(join(ROOT, 'app.js'))) throw new Error('app.js is missing. Run npm run build first.');
 
   await mkdir(args.out, { recursive: true });
@@ -146,7 +149,7 @@ async function main() {
         const d = window.__dbg, gl = d.renderer.getContext(), px = new Uint8Array(4);
         d.step(1); // runs the profiler-wrapped step once so window.__prof has its feature list
         d.teleport(place); d.setTod(tod);
-        const time = () => { let cpu = 0, tot = 0; for (let i = 0; i < n; i++) { window.__bclock += 1000 / 60; const a = performance.now(); d.stepRaw(window.__bclock); const b = performance.now(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); const c = performance.now(); cpu += b - a; tot += c - a; } return { cpu: cpu / n, total: tot / n, calls: d.renderer.info.render.calls, tris: d.renderer.info.render.triangles }; };
+        const time = () => { let cpu = 0, tot = 0; d.renderer.info.autoReset = false; d.renderer.info.reset(); for (let i = 0; i < n; i++) { window.__bclock += 1000 / 60; const a = performance.now(); d.stepRaw(window.__bclock); const b = performance.now(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); const c = performance.now(); cpu += b - a; tot += c - a; } return { cpu: cpu / n, total: tot / n, calls: Math.round(d.renderer.info.render.calls / n), tris: Math.round(d.renderer.info.render.triangles / n) }; };
         time(); // warm-up
         const rows = [{ off: '(none)', ...time() }];
         for (const f of window.__prof.features || []) {
@@ -172,6 +175,7 @@ async function main() {
       for (let i = 0; i < warmup + frames; i++) {
         if (scene.pan) d.player.yaw = yaw0 + Math.sin((i / (warmup + frames)) * Math.PI * 2) * scene.pan;
         window.__bclock += 1000 / 60;
+        if (i === warmup + frames - 1) { d.renderer.info.autoReset = false; d.renderer.info.reset(); } // count draws for the last frame only
         const a = performance.now();
         d.stepRaw(window.__bclock);
         gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); // GPU sync point: the frame is finished when this returns
@@ -179,8 +183,9 @@ async function main() {
         if (i >= warmup) times.push(ms);
       }
       if (scene.walk) d.keys[scene.walk] = false;
-      const info = d.renderer.info.render;
-      return { times, calls: info.calls, triangles: info.triangles };
+      const info = d.renderer.info.render, out = { times, calls: info.calls, triangles: info.triangles };
+      d.renderer.info.reset();
+      return out;
     }, { scene, warmup: cfg.warmup, frames: cfg.frames });
 
     const perScene = Object.fromEntries(scenes.map((s) => [s.id, { rounds: [] }]));

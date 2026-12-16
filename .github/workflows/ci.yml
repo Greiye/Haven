@@ -17,7 +17,7 @@ jobs:
   build-and-bench:
     name: Build and frame-time budget
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -47,11 +47,13 @@ jobs:
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
 
-      - name: Diagnose (temporary)
-        run: npm run bench -- --diagnose --frames 2
-
       - name: Frame-time benchmark
-        run: npm run bench -- --scenes market-square --rounds 1 --warmup 2 --frames 5
+        id: bench
+        run: npm run bench
+
+      - name: Per-feature cost breakdown (only when over budget)
+        if: failure() && steps.bench.outcome == 'failure'
+        run: npm run bench -- --diagnose --frames 2
 
       - name: Upload benchmark results
         if: always()
