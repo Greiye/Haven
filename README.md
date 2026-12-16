@@ -59,7 +59,7 @@ Every push to `main` and every pull request runs `.github/workflows/ci.yml`: it 
 - **What is timed:** one full game frame (update + all render passes) up to a GPU sync point. Each scene runs 2 warm-up and 6 timed frames, twice; the reported p50 and p95 are the median across the two rounds.
 - **What it is sensitive to:** software rendering is a few seconds per frame and is bound by geometry, so the check mostly catches more triangles, draw calls, shadow casters and per-frame JavaScript. Pixel-heavy post effects barely move it. Frame-to-frame noise is low, so a handful of frames is enough.
 - **When it fails:** CI runs `npm run bench -- --diagnose`, which times the market scene with each feature (shadows, trees, grass, water, bloom, fog and so on) switched off in turn, so the log shows where the time went.
-- **Budget:** `bench/frame-budget.json` stores p50 and p95 per scene plus the settings it was recorded with. A scene fails when it is over budget by more than the tolerance (default p50 +35%, p95 +50%, and at least 4 ms) to absorb CI noise.
+- **Budget:** `bench/frame-budget.json` stores p50 and p95 per scene plus the settings it was recorded with. A scene fails when it is over budget by more than the tolerance (default p50 +35%, p95 +50%, and at least 4 ms) to absorb CI noise. Any page error during the run also fails it, because a scene that stops rendering would otherwise get faster and pass. `npm test` covers the budget comparison.
 - **Results:** each run uploads a `frame-time-results` artifact (`results.json`, `summary.md`, `suggested-budget.json` and a screenshot per scene) and writes the table to the job summary.
 
 Run it locally:

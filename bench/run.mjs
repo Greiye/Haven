@@ -20,6 +20,7 @@ import { extname, join, normalize, resolve, sep, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chromium } from 'playwright';
+import { checkBudget, DEFAULT_TOLERANCE } from './budget.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -93,7 +94,7 @@ async function main() {
     rounds: +(args.rounds || env.rounds || 2),
     seed: +(args.seed || env.seed || 1337),
   };
-  const tol = { p50: 0.35, p95: 0.5, minMs: 4, ...(budget?.tolerance || {}) };
+  const tol = { ...DEFAULT_TOLERANCE, ...(budget?.tolerance || {}) };
   const wanted = args.scenes ? new Set(args.scenes.split(',').map((s) => s.trim())) : null;
   const scenes = wanted ? [...SCENES, ...EXTRA_SCENES].filter((s) => wanted.has(s.id)) : SCENES;
   if (!scenes.length) throw new Error(`No scenes match --scenes ${args.scenes}. Known: ${[...SCENES, ...EXTRA_SCENES].map((s) => s.id).join(', ')}`);
@@ -211,23 +212,8 @@ async function main() {
     }
 
     // Check against the stored budget.
-    const rows = [];
-    let failed = 0;
-    for (const scene of scenes) {
-      const m = results[scene.id], b = budget?.scenes?.[scene.id];
-      const row = { id: scene.id, ...m, budget: b || null, status: 'new' };
-      if (b) {
-        const over = [];
-        for (const k of ['p50', 'p95']) {
-          const limit = b[k] * (1 + tol[k]);
-          if (m[k] > limit && m[k] - b[k] > tol.minMs) over.push(`${k} ${m[k]} ms > ${r2(limit)} ms (budget ${b[k]} ms +${Math.round(tol[k] * 100)}%)`);
-        }
-        row.status = over.length ? 'over' : 'ok';
-        row.reasons = over;
-        if (over.length) failed++;
-      }
-      rows.push(row);
-    }
+    const rows = checkBudget(Object.fromEntries(scenes.map((s) => [s.id, results[s.id]])), budget, tol);
+    const failed = rows.filter((r) => r.status === 'over').length;
     if (budget && budget.env?.renderer && budget.env.renderer !== info.renderer) console.warn(`::warning::Renderer differs from the one the budget was recorded on (${budget.env.renderer}). Numbers may not be comparable.`);
     if (errors.length) console.warn(`Page errors during the run:\n  ${errors.join('\n  ')}`);
 
@@ -248,6 +234,7 @@ async function main() {
       ...rows.map((r) => `| ${r.id} | ${r.p50} | ${r.p95} | ${r.budget ? `${r.budget.p50} / ${r.budget.p95}` : '–'} | ${r.drawCalls} | ${r.status === 'over' ? '❌ over: ' + r.reasons.join('; ') : r.status === 'ok' ? '✅' : 'no budget'} |`),
       ``,
       `Tolerance: p50 +${Math.round(tol.p50 * 100)}%, p95 +${Math.round(tol.p95 * 100)}%, and at least ${tol.minMs} ms over budget.`,
+      ...(errors.length ? ['', `❌ ${errors.length} page error(s) during the run.`] : []),
     ].join('\n');
     await writeFile(join(args.out, 'summary.md'), md + '\n');
     if (process.env.GITHUB_STEP_SUMMARY) await writeFile(process.env.GITHUB_STEP_SUMMARY, md + '\n', { flag: 'a' });
@@ -258,8 +245,10 @@ async function main() {
       console.log(`\nWrote ${args.budget}`);
     } else if (!budget) {
       console.log(`\nNo budget file at ${args.budget}. Run npm run bench:update to create one.`);
-    } else if (failed) {
-      console.error(`\n${failed} scene(s) over the frame-time budget.`);
+    } else if (failed || errors.length) {
+      // Page errors fail too: a scene that stops rendering (shader error, exception) would otherwise get faster and pass.
+      if (failed) console.error(`\n${failed} scene(s) over the frame-time budget.`);
+      if (errors.length) console.error(`\n${errors.length} page error(s) during the run; see above.`);
       exitCode = 1;
     } else {
       console.log('\nAll scenes within budget.');
