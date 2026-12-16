@@ -1,0 +1,26 @@
+{
+  "$comment": "Per-scene frame-time budget in ms (median over rounds of p50 / p95). Recorded on the GitHub-hosted ubuntu-24.04 runner (CI run 49884622730). Regenerate with npm run bench:update, or copy suggested-budget.json from a CI run.",
+  "env": {
+    "quality": "low",
+    "width": 640,
+    "height": 360,
+    "warmup": 2,
+    "frames": 6,
+    "rounds": 2,
+    "seed": 1337,
+    "renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"
+  },
+  "tolerance": {
+    "p50": 0.35,
+    "p95": 0.5,
+    "minMs": 4
+  },
+  "scenes": {
+    "east-gate": { "p50": 5738.93, "p95": 5774.91 },
+    "thornwood": { "p50": 6423.82, "p95": 6446.79 },
+    "market-square": { "p50": 5837.88, "p95": 5870.38 },
+    "mirror-pond": { "p50": 5789.8, "p95": 5816.26 },
+    "dock-end": { "p50": 5536.28, "p95": 5562.97 },
+    "market-night": { "p50": 4014.83, "p95": 4052.21 }
+  }
+}

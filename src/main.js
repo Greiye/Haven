@@ -1600,6 +1600,8 @@ document.addEventListener('visibilitychange', () => { if (AC) { if (document.hid
   } catch (err) { console.error(err); $('status').textContent = 'Could not start: ' + err.message + '. WebGL2 is required.'; window.__err = String(err.stack || err); }
 })();
 window.__dbg = { flowers: () => FLOWER_SPOTS, groundAt, step: (n) => { for (let i = 0; i < n; i++) step(performance.now()); }, teleport, player, camera, people: () => people, WG, pad, pollPad, setStarted: (v) => { started = v; }, setTod: (v) => { tod = v; $('tod').value = v; updateSun(); }, applyQuality };
+// Frame-time benchmark hook (bench/run.mjs). stepRaw is captured here, before the profiler below wraps step(), so the benchmark times the game frame alone.
+Object.assign(window.__dbg, { stepRaw: step, keys, renderer, places: PLACES });
 
 // ---------------------------------------------------------------- PWA: install prompt + offline cache
 let deferredInstall = null;
