@@ -50,6 +50,7 @@ const { values: args } = parseArgs({
     rounds: { type: 'string' },
     seed: { type: 'string' },
     headed: { type: 'boolean', default: false },
+    diagnose: { type: 'boolean', default: false },
   },
 });
 
@@ -138,6 +139,27 @@ async function main() {
       return { renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER), quality: document.getElementById('quality').value, ua: navigator.userAgent };
     }, cfg.quality);
     console.log(`Booted in ${(bootMs / 1000).toFixed(1)} s · quality ${info.quality} · ${cfg.width}x${cfg.height} · ${info.renderer}`);
+
+    if (args.diagnose) {
+      // Per-feature cost: time a few frames with everything on, then with each feature off in turn.
+      const diag = await page.evaluate(({ place, tod, n }) => {
+        const d = window.__dbg, gl = d.renderer.getContext(), px = new Uint8Array(4);
+        d.step(1); // runs the profiler-wrapped step once so window.__prof has its feature list
+        d.teleport(place); d.setTod(tod);
+        const time = () => { let cpu = 0, tot = 0; for (let i = 0; i < n; i++) { window.__bclock += 1000 / 60; const a = performance.now(); d.stepRaw(window.__bclock); const b = performance.now(); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px); const c = performance.now(); cpu += b - a; tot += c - a; } return { cpu: cpu / n, total: tot / n, calls: d.renderer.info.render.calls, tris: d.renderer.info.render.triangles }; };
+        time(); // warm-up
+        const rows = [{ off: '(none)', ...time() }];
+        for (const f of window.__prof.features || []) {
+          if (!f.avail || !f.on) continue;
+          window.__prof.set(f.id, false); time(); rows.push({ off: f.id, ...time() }); window.__prof.set(f.id, true);
+        }
+        return rows;
+      }, { place: 2, tod: 0.79, n: +(args.frames || 3) });
+      console.log('\nFeature off        total ms   step ms   calls   triangles');
+      for (const r of diag) console.log(`${r.off.padEnd(16)} ${r.total.toFixed(1).padStart(9)} ${r.cpu.toFixed(1).padStart(9)} ${String(r.calls).padStart(7)} ${String(r.tris).padStart(11)}`);
+      await writeFile(join(args.out, 'diagnose.json'), JSON.stringify(diag, null, 2) + '\n');
+      return;
+    }
 
     // One scene run: reset the player to the place, warm up, then time `frames` frames.
     const runScene = (scene) => page.evaluate(({ scene, warmup, frames }) => {

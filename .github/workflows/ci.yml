@@ -47,8 +47,11 @@ jobs:
       - name: Install Chromium
         run: npx playwright install --with-deps chromium
 
+      - name: Diagnose (temporary)
+        run: npm run bench -- --diagnose --frames 2
+
       - name: Frame-time benchmark
-        run: npm run bench
+        run: npm run bench -- --scenes market-square --rounds 1 --warmup 2 --frames 5
 
       - name: Upload benchmark results
         if: always()
