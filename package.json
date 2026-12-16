@@ -6,8 +6,15 @@
   "type": "module",
   "scripts": {
     "build": "esbuild src/main.js --bundle --minify --format=esm --target=es2020 --outfile=app.js",
-    "serve": "python3 -m http.server 8080"
+    "serve": "python3 -m http.server 8080",
+    "bench": "node bench/run.mjs",
+    "bench:update": "node bench/run.mjs --update"
   },
-  "dependencies": { "three": "0.170.0" },
-  "devDependencies": { "esbuild": "^0.25.0" }
+  "dependencies": {
+    "three": "0.170.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "playwright": "^1.66.0"
+  }
 }
