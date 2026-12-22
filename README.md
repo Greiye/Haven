@@ -1,6 +1,6 @@
 # Haven
 
-A first-person walk through a procedurally generated medieval valley, rendered live in the browser with Three.js (WebGL2). There are no downloaded models or textures: terrain, buildings, trees, materials, sky and sound are all generated in code.
+A first-person walk through a procedurally generated medieval valley, rendered live in the browser with Three.js (WebGL2). Terrain, buildings, trees, materials, sky and sound are generated in code. The **Max** preset (or the Graphics panel) adds photo-scanned CC0 textures and models from [Poly Haven](https://polyhaven.com).
 
 **Play:** https://greiye.github.io/Haven/ (after enabling GitHub Pages, see below)
 
@@ -29,6 +29,8 @@ A first-person walk through a procedurally generated medieval valley, rendered l
 | Travel | 1–5 | Go button | LB / RB |
 | Sun | T / G or the Hour slider | | D-pad left / right |
 | Sound | M | | Y |
+| Graphics panel | O | | |
+| Profiler | P | | |
 | Pause / start | Esc | | Start (A on the title card) |
 
 ## Host it on GitHub Pages
@@ -92,3 +94,31 @@ Rendering techniques follow public Three.js showcase work: [Codrops fluffy grass
 - Layered clouds (domain-warped cumulus + cirrus), silver-lined edges
 - Daytime hemisphere fill, stronger bloom, new grade (sharpen, split-tone, vibrance)
 - Brighter bark; fallen logs, stumps, mushrooms
+
+## v6: Max preset and the Graphics panel
+The goal is a ceiling to work down from: start on **Max**, then turn individual features down in the Graphics panel (**O**, or GRAPHICS on the title card) until the look and frame rate suit you. Changes apply live and are saved; the HUD shows `max*` once a preset has been changed. Pick a preset again (or *Reset to preset*) to clear the changes. The profiler (**P**) shows what each pass costs.
+
+| Setting | Options | Max |
+|---|---|---|
+| Render scale | 50% to 2× supersampled | Native |
+| Pixel-ratio cap | 1× to none | None |
+| Anti-aliasing | SMAA, 2/4/8× MSAA | 8× (clamped to the GPU's limit) |
+| Adaptive resolution | on / off | Off |
+| Surface textures | Procedural, Scanned 1K, Scanned 2K | Scanned 2K |
+| Scanned rocks, ferns, logs | on / off | On |
+| Shadow map | 1024² to 8192² | 8192² |
+| Shadow distance | 60 to 220 m | 150 m |
+| Ambient occlusion, samples | on / off, 8 to 32 | On, 24 |
+| Sun shafts & flare | off, 20 to 96 taps | 64 |
+| Grass blades, distance, style | off to 2M, 38 to 140 m, Classic / Fine | 2M, 110 m, Fine |
+| Height fog, haze density | on / off, very clear to thick | On, light |
+| Bloom, grade | on / off | On |
+
+What Max adds over Ultra:
+- **Scanned PBR textures** (15 Poly Haven sets, colour + normal + AO/roughness/height, 2K WebP, 43 MB, loaded only when used). The terrain splat uses seven of them in texture arrays (grass, forest floor, path gravel, rock, cobble, mud bank, snow) with height-based blending, so pebbles poke through mud and grass fills cracks; rock is biplanar-mapped so cliffs are not stretched; far away each layer fades to its mean colour so tiling never shows. Walls, plaster, timber beams (placed by the procedural beam pattern), clay and slate roofs, planks and both barks are swapped onto the existing materials. 1K mode downsizes the same files at load to save GPU memory.
+- **Scanned models** (moss rock sets, a fern and a fallen trunk, 12 MB) at the same spots as the procedural rocks, ferns and logs. Each has a full-detail and a simplified (~12%) LOD, re-sorted into near and far instanced meshes as you move.
+- **Height fog**: haze integrated along the view ray with an exponential height falloff, so the valley is hazy and peaks stay clear (also on High and Ultra).
+- **Fine grass**: thinner blades with per-blade hue and dryness variation, 2M blades.
+- 8K shadow map over a 300 m square, 8× MSAA, 24-sample GTAO, 64-tap sun shafts, no pixel-ratio cap.
+
+Re-fetch or change the assets with `python3 tools/fetch_textures.py` and `python3 tools/fetch_models.py --gt <gltf-transform>` (`npm i -g @gltf-transform/cli`). Credits: `assets/tex/CREDITS.md`, `assets/models/CREDITS.md` (all CC0).

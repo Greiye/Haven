@@ -9,6 +9,7 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 const $ = (id) => document.getElementById(id);
 const tick = () => new Promise(r => setTimeout(r, 0));
@@ -270,6 +271,72 @@ function canvasTex(S, draw, opaque) {
   if (opaque) { t.wrapS = t.wrapT = THREE.RepeatWrapping; } return t;
 }
 
+// ---------------------------------------------------------------- scanned PBR textures (Poly Haven, CC0; see assets/tex/CREDITS.md), loaded on demand
+// Each set is three WebP files: _c colour, _n normal (OpenGL), _m AO / roughness / height. Terrain layers go into texture arrays
+// (three samplers for seven layers); everything else is a plain texture swapped onto the existing materials.
+const SCAN_TERRAIN = ['grass', 'forest', 'path', 'rock', 'cobble', 'mud', 'snow'];
+const SCAN_LAYER_SCALE = [2.4, 3.0, 2.8, 7.0, 3.0, 2.6, 5.0]; // metres per tile, same order
+const SCAN_OTHER = ['stone', 'plaster', 'beam', 'planks', 'slate', 'clay', 'oakbark', 'pinebark'];
+const SCAN = { size: 0, want: 'off', loading: null, arr: null, tex: {}, rockC: null, apply: [], cache: new Map(),
+  dummyArr: (() => { const t = new THREE.DataArrayTexture(new Uint8Array(4 * 7).fill(128), 1, 1, 7); t.needsUpdate = true; return t; })() };
+let terrainU = null;
+async function fetchBitmap(url, size) {
+  const r = await fetch(url); if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+  return createImageBitmap(await r.blob(), { resizeWidth: size, resizeHeight: size, resizeQuality: 'high', premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+}
+function scanTexParams(t, srgb) { t.wrapS = t.wrapT = THREE.RepeatWrapping; t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true;
+  t.anisotropy = maxAniso(); if (srgb) t.colorSpace = THREE.SRGBColorSpace; t.needsUpdate = true; return t; }
+async function loadScan(size, onProgress = () => {}) {
+  if (SCAN.size === size) return;
+  const old = SCAN; const total = SCAN_TERRAIN.length * 3 + SCAN_OTHER.length * 3 + 1; let done = 0; const tick = () => onProgress(++done / total);
+  const cv = document.createElement('canvas'); cv.width = cv.height = size; const g = cv.getContext('2d', { willReadFrequently: true });
+  const arr = {};
+  for (const kind of ['c', 'n', 'm']) {
+    const data = new Uint8Array(size * size * 4 * SCAN_TERRAIN.length);
+    const bmps = await Promise.all(SCAN_TERRAIN.map((k) => fetchBitmap(`assets/tex/${k}_${kind}.webp`, size).then((b) => { tick(); return b; })));
+    bmps.forEach((b, i) => { g.clearRect(0, 0, size, size); g.drawImage(b, 0, 0); data.set(g.getImageData(0, 0, size, size).data, i * size * size * 4); b.close(); });
+    arr[kind] = scanTexParams(new THREE.DataArrayTexture(data, size, size, SCAN_TERRAIN.length), kind === 'c');
+  }
+  const tex = {};
+  await Promise.all(SCAN_OTHER.map(async (k) => { const [c, n, m] = await Promise.all(['c', 'n', 'm'].map((kind) => fetchBitmap(`assets/tex/${k}_${kind}.webp`, size).then((b) => { tick(); return b; })));
+    tex[k] = { c: scanTexParams(new THREE.Texture(c), true), n: scanTexParams(new THREE.Texture(n), false), m: scanTexParams(new THREE.Texture(m), false) }; }));
+  const rockC = scanTexParams(new THREE.Texture(await fetchBitmap('assets/tex/rock_c.webp', size)), true); tick();
+  if (old.arr) Object.values(old.arr).forEach((t) => t.dispose());
+  Object.values(old.tex).forEach((s) => Object.values(s).forEach((t) => t.dispose())); old.rockC?.dispose(); SCAN.cache.forEach((t) => t.dispose()); SCAN.cache.clear();
+  Object.assign(SCAN, { size, arr, tex, rockC });
+}
+// a scanned texture with its own UV repeat (clones share the uploaded image)
+function scanTex(key, kind, rx = 1, ry = rx) {
+  const id = `${key}_${kind}_${rx}_${ry}`; let t = SCAN.cache.get(id);
+  if (!t) { t = SCAN.tex[key][kind].clone(); t.repeat.set(rx, ry); t.needsUpdate = true; SCAN.cache.set(id, t); } return t;
+}
+// Registers a standard material for the texture swap. tint: scanned colour keeps only the brightness of the vertex colour, times tint.
+function scanMat(mat, key, { rep = [1, 1], tint = 0, nScale = 1, rough = 1 } = {}) {
+  const proc = { map: mat.map, normalMap: mat.normalMap, normalScale: mat.normalScale.clone(), roughness: mat.roughness };
+  if (tint) { const prev = mat.onBeforeCompile; mat.onBeforeCompile = (sh, r) => { prev?.(sh, r);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <color_fragment>', `#if defined(SCAN_TINT) && defined(USE_COLOR)
+      diffuseColor.rgb *= vec3(dot(vColor, vec3(0.299, 0.587, 0.114))) * SCAN_TINT;
+    #else
+      #include <color_fragment>
+    #endif`); }; }
+  SCAN.apply.push((on) => {
+    if (on) { mat.map = scanTex(key, 'c', ...rep); mat.normalMap = scanTex(key, 'n', ...rep); mat.roughnessMap = mat.aoMap = scanTex(key, 'm', ...rep);
+      mat.normalScale.set(nScale, nScale); mat.roughness = rough; mat.aoMapIntensity = 1; if (tint) mat.defines = { ...mat.defines, SCAN_TINT: tint.toFixed(3) }; }
+    else { Object.assign(mat, { map: proc.map, normalMap: proc.normalMap, roughness: proc.roughness, roughnessMap: null, aoMap: null }); mat.normalScale.copy(proc.normalScale);
+      if (mat.defines) delete mat.defines.SCAN_TINT; }
+    mat.needsUpdate = true;
+  });
+}
+let scanToken = 0;
+async function setScan(mode, onProgress) {
+  const tok = ++scanToken; SCAN.want = mode;
+  if (mode !== 'off') { try { await loadScan(mode === '1k' ? 1024 : 2048, onProgress); } catch (e) { console.warn('Scanned textures failed to load', e); mode = 'off'; } }
+  if (tok !== scanToken) return;
+  const on = mode !== 'off' && SCAN.size > 0;
+  if (terrainU) { terrainU.uScan.value = on ? 1 : 0; for (const k of ['c', 'n', 'm']) terrainU['tArr' + k.toUpperCase()].value = on ? SCAN.arr[k] : SCAN.dummyArr; }
+  SCAN.apply.forEach((f) => f(on));
+}
+
 // ---------------------------------------------------------------- renderer / scene
 const canvas = $('gl');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, powerPreference: 'high-performance', stencil: false });
@@ -279,16 +346,56 @@ renderer.outputColorSpace = THREE.SRGBColorSpace;
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 9000);
 camera.layers.enable(1);
-scene.fog = new THREE.FogExp2(0xb8c8d8, 0.0011);
+// Fog: exponential-squared by default; with height fog on it integrates an exponential height falloff along the view ray,
+// so valleys are hazy and the peaks stay clear. Three only refreshes fogNear/fogFar for Fog and fogDensity for FogExp2,
+// so this class claims both: FOG_EXP2 is defined in the shaders, and fogNear carries the density, fogFar the height-fog switch.
+class HavenFog extends THREE.FogExp2 {
+  constructor(color, density) { super(color, density); this.isFog = true; this.far = 0; }
+  get near() { return this.density; } set near(v) { this.density = v; }
+}
+THREE.ShaderChunk.fog_pars_vertex = '#ifdef USE_FOG\n varying float vFogDepth; varying vec3 vFogWorld;\n#endif';
+THREE.ShaderChunk.fog_vertex = '#ifdef USE_FOG\n vFogDepth = - mvPosition.z; vFogWorld = (mvPosition.xyz - viewMatrix[3].xyz) * mat3(viewMatrix);\n#endif';
+THREE.ShaderChunk.fog_pars_fragment = `#ifdef USE_FOG
+  uniform vec3 fogColor; varying float vFogDepth; varying vec3 vFogWorld;
+  #ifdef FOG_EXP2
+    uniform float fogDensity; uniform float fogNear; uniform float fogFar;
+  #else
+    uniform float fogNear; uniform float fogFar;
+  #endif
+#endif`;
+THREE.ShaderChunk.fog_fragment = `#ifdef USE_FOG
+  #ifdef FOG_EXP2
+    float fogFactor = 1.0 - exp( - fogNear * fogNear * vFogDepth * vFogDepth );
+    if ( fogFar > 0.5 ) {
+      vec3 fRay = vFogWorld - cameraPosition; float fLen = length( fRay );
+      const float fK = 0.016, fBase = 12.0;
+      float fY0 = cameraPosition.y - fBase, fDy = fRay.y;
+      float fInt = abs( fDy ) > 0.05 ? ( exp( -fK * fY0 ) - exp( -fK * ( fY0 + fDy ) ) ) / ( fK * fDy ) : exp( -fK * fY0 );
+      fogFactor = 1.0 - exp( - fogNear * 1.7 * fLen * clamp( fInt, 0.0, 6.0 ) );
+    }
+  #else
+    float fogFactor = smoothstep( fogNear, fogFar, vFogDepth );
+  #endif
+  gl_FragColor.rgb = mix( gl_FragColor.rgb, fogColor, fogFactor );
+#endif`;
+scene.fog = new HavenFog(0xb8c8d8, 0.0011);
 const U = { time: { value: 0 } };
 
+// Presets. Every key except tex (procedural texture size, applied at load) can be changed live in the Graphics panel (O key).
+const BASE = { scale: 1, shadowDist: 95, scan: 'off', models: false, bloom: true, grade: true, hfog: false, dynres: true, grassFine: false };
 const QUALITY = {
-  low:    { tex: 512, pr: 1.0,  shadow: 2048, grass: 90000,  R: 38, msaa: 0, refl: 256,  dist: 0.0009,  ao: false, aoSamples: 0,  rays: 0 },
-  medium: { tex: 512, pr: 1.25, shadow: 2048, grass: 220000, R: 52, msaa: 4, refl: 512,  dist: 0.0007,  ao: false, aoSamples: 0,  rays: 20 },
-  high:   { tex: 1024, pr: 1.5,  shadow: 4096, grass: 400000, R: 64, msaa: 4, refl: 512,  dist: 0.00065, ao: true,  aoSamples: 12, rays: 32 },
-  ultra:  { tex: 1024, pr: 2.0,  shadow: 4096, grass: 700000, R: 82, msaa: 4, refl: 512,  dist: 0.0006,  ao: true,  aoSamples: 16, rays: 48 },
+  low:    { ...BASE, tex: 512, pr: 1.0,  shadow: 2048, grass: 90000,  R: 38, msaa: 0, refl: 256,  dist: 0.0009,  ao: false, aoSamples: 12, rays: 0 },
+  medium: { ...BASE, tex: 512, pr: 1.25, shadow: 2048, grass: 220000, R: 52, msaa: 4, refl: 512,  dist: 0.0007,  ao: false, aoSamples: 12, rays: 20 },
+  high:   { ...BASE, tex: 1024, pr: 1.5,  shadow: 4096, grass: 400000, R: 64, msaa: 4, refl: 512,  dist: 0.00065, ao: true,  aoSamples: 12, rays: 32, hfog: true },
+  ultra:  { ...BASE, tex: 1024, pr: 2.0,  shadow: 4096, grass: 700000, R: 82, msaa: 4, refl: 512,  dist: 0.0006,  ao: true,  aoSamples: 16, rays: 48, hfog: true },
+  // Max: everything at its ceiling. Native resolution on any display, 8x MSAA, an 8K shadow map over a wider area,
+  // 2M fine grass blades out to 110 m, scanned 2K PBR textures and models, 24-sample GTAO, 64-tap sun shafts, no adaptive resolution.
+  max:    { ...BASE, tex: 1024, pr: 4.0,  shadow: 8192, grass: 2000000, R: 110, msaa: 8, refl: 512, dist: 0.00055, ao: true,  aoSamples: 24, rays: 64, hfog: true, scan: '2k', models: true, shadowDist: 150, dynres: false, grassFine: true },
 };
-let Q = QUALITY.high;
+let Q = { ...QUALITY.high };
+let QOVR = {}; // per-feature overrides on top of the preset (Graphics panel), saved in localStorage
+try { QOVR = JSON.parse(localStorage.getItem('haven-opts') || '{}') || {}; } catch {}
+const resolveQ = (preset) => ({ ...QUALITY[preset], ...QOVR });
 
 // ---------------------------------------------------------------- shader helpers
 const SHARP_ALPHA = `
@@ -339,14 +446,20 @@ function buildTerrain() {
   const CH = 16, SEG = (N / CH); // 64 cells per chunk
   const mat = new THREE.MeshStandardMaterial({ roughness: 0.95, metalness: 0 });
   const tu = { tGrass: { value: TEX.grass.map }, tDirt: { value: TEX.dirt.map }, tRock: { value: TEX.rock.map }, tSand: { value: TEX.sand.map }, tCobble: { value: TEX.cobble.map },
-    tRockN: { value: TEX.rock.normal }, tSandN: { value: TEX.sand.normal }, tCobN: { value: TEX.cobble.normal }, uMask: { value: maskTex }, uPatch: { value: TEX.patch }, uWorld: { value: WORLD }, uTime: U.time };
+    tRockN: { value: TEX.rock.normal }, tSandN: { value: TEX.sand.normal }, tCobN: { value: TEX.cobble.normal }, uMask: { value: maskTex }, uPatch: { value: TEX.patch }, uWorld: { value: WORLD }, uTime: U.time,
+    tArrC: { value: SCAN.dummyArr }, tArrN: { value: SCAN.dummyArr }, tArrM: { value: SCAN.dummyArr }, uScan: { value: 0 }, uLS: { value: SCAN_LAYER_SCALE } };
+  terrainU = tu;
   mat.onBeforeCompile = (s) => {
     Object.assign(s.uniforms, tu);
     s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vWP; varying vec3 vWN;')
       .replace('#include <worldpos_vertex>', '#include <worldpos_vertex>\nvWP = (modelMatrix*vec4(transformed,1.0)).xyz; vWN = normalize(mat3(modelMatrix)*objectNormal);');
     s.fragmentShader = s.fragmentShader.replace('#include <common>', `#include <common>
       varying vec3 vWP; varying vec3 vWN; uniform sampler2D tGrass,tDirt,tRock,tSand,tCobble,tRockN,tSandN,tCobN,uMask,uPatch; uniform float uWorld; uniform float uTime;
+      uniform highp sampler2DArray tArrC, tArrN, tArrM; uniform float uScan; uniform float uLS[7];
       ${GLSL_NOISE}
+      // scanned layers: 0 grass, 1 forest floor, 2 path, 3 rock, 4 cobble, 5 mud bank, 6 snow
+      float sW[7]; vec3 sM[7]; vec2 sN; float sAO;
+      void sMix(int L, float t) { t = clamp(t, 0.0, 1.0); for (int i = 0; i < 7; i++) sW[i] *= (1.0 - t); sW[L] += t; }
       vec3 tri(sampler2D t, vec3 p, vec3 n, float sc){ vec3 w=pow(abs(n),vec3(4.)); w/=(w.x+w.y+w.z);
         return texture2D(t,p.zy*sc).rgb*w.x + texture2D(t,p.xz*sc).rgb*w.y + texture2D(t,p.xy*sc).rgb*w.z; }
       float tRough; float gRw; float gInTown; vec4 gM;`)
@@ -375,14 +488,57 @@ function buildTerrain() {
       if (vWP.y < 0.2) { float dd = max(-vWP.y, 0.0);
         col *= mix(vec3(1.0), vec3(0.55,0.8,0.82), smoothstep(0.0, 5.0, dd));
         col += vec3(0.9,1.0,0.95) * caustic(vWP.xz*0.35, uTime) * 0.18 * exp(-dd*0.18) * smoothstep(0.0,0.4,dd); }
-      diffuseColor.rgb *= col * 1.35;
-      tRough = mix(0.96, 0.35, wet); tRough = mix(tRough, 0.82, gRw); tRough = mix(tRough, 0.55, snow);`)
+      tRough = mix(0.96, 0.35, wet); tRough = mix(tRough, 0.82, gRw); tRough = mix(tRough, 0.55, snow);
+      sN = vec2(0.0); sAO = 1.0;
+      if (uScan > 0.5) {
+        for (int i = 0; i < 7; i++) sW[i] = 0.0;
+        sW[1] = 1.0;
+        sMix(0, smoothstep(0.02, 0.45, m.r + 0.25*(pn-0.5) + 0.2));
+        sMix(1, (1.0 - m.g) * 0.85);
+        sMix(2, m.b * (1.0 - gInTown)); sMix(4, m.b * gInTown);
+        sMix(5, m.a); sMix(3, max(gRw, smoothstep(45.0, 115.0, vWP.y + pn * 20.0) * 0.8 * (1.0 - m.b))); sMix(6, snow);
+        // height-based blend: the layer whose surface stands higher wins at the transition (pebbles poke through mud, grass fills cracks)
+        // explicit gradients: the per-layer branches below are not uniform across a pixel quad, so implicit derivatives would break mip selection
+        vec2 gX = dFdx(wuv), gY = dFdy(wuv); vec3 pX = dFdx(vWP), pY = dFdy(vWP);
+        float hb[7]; float hmax = -9.0;
+        for (int i = 0; i < 7; i++) { sM[i] = vec3(1.0, 0.8, 0.5); hb[i] = -9.0;
+          if (sW[i] > 0.003) { vec2 uv = (i == 3 ? vWP.xz : wuv) / uLS[i]; sM[i] = textureGrad(tArrM, vec3(uv, float(i)), gX / uLS[i], gY / uLS[i]).rgb; hb[i] = sW[i] + sM[i].b * 0.6; hmax = max(hmax, hb[i]); } }
+        float wsum = 0.0; for (int i = 0; i < 7; i++) { sW[i] = max(hb[i] - hmax + 0.22, 0.0); wsum += sW[i]; }
+        vec3 sc = vec3(0.0); float sr = 0.0; sAO = 0.0;
+        float camD = length(vWP - cameraPosition), far = smoothstep(12.0, 90.0, camD), farA = smoothstep(80.0, 450.0, camD) * 0.75;
+        for (int i = 0; i < 7; i++) { float w = sW[i] / wsum; if (w < 0.002) continue;
+          vec2 uv = wuv / uLS[i], dx = gX / uLS[i], dy = gY / uLS[i];
+          vec3 c; vec3 nn;
+          if (i == 3) { // rock: biplanar (top + dominant side) so cliffs are not stretched
+            vec3 an = abs(wn0); bool sx = an.x > an.z; vec2 suv = (sx ? vWP.zy : vWP.xy) / uLS[i], sdx = (sx ? pX.zy : pX.xy) / uLS[i], sdy = (sx ? pY.zy : pY.xy) / uLS[i];
+            float ty = smoothstep(0.55, 0.85, an.y);
+            c = mix(textureGrad(tArrC, vec3(suv, 3.0), sdx, sdy).rgb, textureGrad(tArrC, vec3(uv, 3.0), dx, dy).rgb, ty);
+            nn = textureGrad(tArrN, vec3(uv, 3.0), dx, dy).xyz * ty + vec3(0.5, 0.5, 1.0) * (1.0 - ty);
+          } else {
+            c = textureGrad(tArrC, vec3(uv, float(i)), dx, dy).rgb;
+            c = mix(c, textureGrad(tArrC, vec3(uv * 0.23 + 0.37, float(i)), dx * 0.23, dy * 0.23).rgb, 0.35 * far);
+            nn = textureGrad(tArrN, vec3(uv, float(i)), dx, dy).xyz;
+          }
+          c = mix(c, textureLod(tArrC, vec3(0.5, 0.5, float(i)), 12.0).rgb, farA); // far away, fade to the layer's mean colour so tiling cannot show
+          if (i == 6) c *= 1.3;
+          sc += c * w; sr += sM[i].g * w; sAO += sM[i].r * w; sN += (nn.xy * 2.0 - 1.0) * w;
+        }
+        sc *= mix(vec3(1.0), vec3(1.12,1.05,0.8), smoothstep(0.55,0.85,pn) * sW[0] / wsum);
+        sc *= mix(1.0, 0.62, wet);
+        col = sc * mix(1.0, sAO, 0.6);
+        tRough = mix(sr, 0.3, wet * 0.8);
+        if (vWP.y < 0.2) { float dd = max(-vWP.y, 0.0);
+          col *= mix(vec3(1.0), vec3(0.55,0.8,0.82), smoothstep(0.0, 5.0, dd));
+          col += vec3(0.9,1.0,0.95) * caustic(vWP.xz*0.35, uTime) * 0.18 * exp(-dd*0.18) * smoothstep(0.0,0.4,dd); }
+        diffuseColor.rgb *= col * 1.08;
+      } else diffuseColor.rgb *= col * 1.35;`)
       .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = tRough;')
       .replace('#include <normal_fragment_maps>', `
       vec3 nd = (texture2D(tRockN, vWP.xz*0.09).xyz*2.-1.)*gRw*1.2 + (texture2D(tCobN, vWP.xz*0.5).xyz*2.-1.)*gM.b*gInTown*1.4 + (texture2D(tSandN, vWP.xz*0.21).xyz*2.-1.)*gM.a*(1.0-gRw)*0.6;
+      if (uScan > 0.5) nd = vec3(sN.x, -sN.y, 0.0) * 1.1;
       vec3 wnp = normalize(normalize(vWN) + vec3(nd.x, 0.0, nd.y));
       normal = normalize((viewMatrix*vec4(wnp,0.0)).xyz);`)
-      .replace('#include <aomap_fragment>', '#include <aomap_fragment>\n reflectedLight.indirectDiffuse *= mix(0.6,1.0,gM.g);');
+      .replace('#include <aomap_fragment>', '#include <aomap_fragment>\n reflectedLight.indirectDiffuse *= mix(0.6,1.0,gM.g) * mix(1.0, sAO, 0.8 * uScan);');
   };
   const group = new THREE.Group();
   for (let cj = 0; cj < CH; cj++) for (let ci = 0; ci < CH; ci++) {
@@ -411,11 +567,11 @@ function buildGrass() {
   const geo = new THREE.InstancedBufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); geo.setIndex(idx);
   const mat = new THREE.MeshStandardMaterial({ roughness: 0.65, metalness: 0, side: THREE.DoubleSide });
-  const gu = { uHeight: { value: heightTex }, uMask: { value: maskTex }, uPatch: { value: TEX.patch }, uCam: { value: new THREE.Vector3() }, uR: { value: Q.R }, uWorld: { value: WORLD }, uPlayer: { value: new THREE.Vector3() }, uTime: U.time, uSun: { value: new THREE.Vector3(0, 1, 0) }, uSunCol: { value: new THREE.Color() } };
+  const gu = { uHeight: { value: heightTex }, uMask: { value: maskTex }, uPatch: { value: TEX.patch }, uCam: { value: new THREE.Vector3() }, uR: { value: Q.R }, uWorld: { value: WORLD }, uPlayer: { value: new THREE.Vector3() }, uTime: U.time, uSun: { value: new THREE.Vector3(0, 1, 0) }, uSunCol: { value: new THREE.Color() }, uFine: { value: 0 } };
   mat.onBeforeCompile = (s) => {
     Object.assign(s.uniforms, gu);
     s.vertexShader = s.vertexShader.replace('#include <common>', `#include <common>
-      attribute vec4 aOff; uniform sampler2D uHeight, uMask, uPatch; uniform vec3 uCam, uPlayer; uniform float uR, uWorld, uTime; varying vec3 vGCol; varying float vGY; varying vec3 vGW;`)
+      attribute vec4 aOff; uniform sampler2D uHeight, uMask, uPatch; uniform vec3 uCam, uPlayer; uniform float uR, uWorld, uTime, uFine; varying vec3 vGCol; varying float vGY; varying vec3 vGW;`)
       .replace('#include <beginnormal_vertex>', `
       vec2 wp = uCam.xz + mod(aOff.xy - uCam.xz + uR, 2.0*uR) - uR;
       vec2 tuv = (wp + uWorld*0.5)/uWorld;
@@ -423,7 +579,7 @@ function buildGrass() {
       float pn = texture2D(uPatch, wp*0.01).r;
       float dd = length(wp - uCam.xz);
       float keep = step(aOff.z, msk.r * 1.15) * (1.0 - smoothstep(uR*0.6, uR, dd));
-      float hgt = (0.32 + 0.6*aOff.w) * (0.55 + 0.9*pn) * keep * mix(0.6, 1.0, msk.r);
+      float hgt = (0.32 + 0.6*aOff.w) * (0.55 + 0.9*pn) * keep * mix(0.6, 1.0, msk.r) * mix(1.0, 0.85 + 0.4*fract(aOff.z*53.0), uFine);
       float ang = aOff.z*97.0 + aOff.w*13.0; float ca = cos(ang), sa = sin(ang);
       float y = position.y;
       vec2 side = vec2(ca, sa);
@@ -433,13 +589,17 @@ function buildGrass() {
       vec2 lean = vec2(0.85, 0.35)*(0.18 + wind*0.42) + vec2(-sa, ca)*(aOff.w-0.5)*0.6 + (toP/pd)*tr*1.6;
       float bend = y*y;
       vec3 gPos = vec3(wp.x, th, wp.y);
-      gPos.xz += side * position.x * 0.085 * (1.0 - y*0.8) * (hgt > 0.0 ? 1.0 : 0.0) + lean * bend * hgt;
+      gPos.xz += side * position.x * 0.085 * mix(1.0, 0.5, uFine) * (1.0 - y*0.8) * (hgt > 0.0 ? 1.0 : 0.0) + lean * bend * hgt;
       gPos.y += y * hgt * (1.0 - 0.25*length(lean)*y);
       vec3 bladeN = normalize(vec3(-sa, 0.0, ca) + vec3(ca,0.0,sa)*position.x*0.9);
       vec3 objectNormal = normalize(mix(bladeN, vec3(0.0,1.0,0.0), 0.55));
       vec3 base = mix(vec3(0.045,0.10,0.015), vec3(0.11,0.17,0.03), pn);
       vec3 tip = mix(vec3(0.19,0.27,0.06), vec3(0.40,0.36,0.12), smoothstep(0.55,0.85,pn) + aOff.w*0.15);
       vGCol = mix(base, tip, y) * mix(0.35, 1.0, msk.g) * (0.5 + 0.5*y);
+      // fine grass: thinner blades with per-blade hue and dryness variation, a little less saturated
+      float hv = fract(aOff.z*91.7 + aOff.w*7.3), dry = smoothstep(0.7, 1.0, hv) * smoothstep(0.3, 0.8, pn);
+      vec3 fineC = mix(vGCol * mix(vec3(0.82, 0.95, 0.78), vec3(1.05, 1.0, 0.85), hv), vGCol.ggg * vec3(1.25, 1.1, 0.6), dry * 0.6);
+      vGCol = mix(vGCol, fineC, uFine);
       vGY = y; vGW = gPos;`)
       .replace('#include <begin_vertex>', 'vec3 transformed = gPos;');
     s.fragmentShader = s.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vGCol; varying float vGY; varying vec3 vGW; uniform vec3 uSun; uniform vec3 uSunCol;')
@@ -453,9 +613,9 @@ function buildGrass() {
   grass.userData.u = gu; scene.add(grass); setGrassCount();
 }
 function setGrassCount() {
-  const n = Q.grass, R = Q.R, a = new Float32Array(n * 4);
+  const n = Math.max(1, Q.grass), R = Q.R, a = new Float32Array(n * 4); grass.visible = Q.grass > 0;
   for (let i = 0; i < n; i++) { a[i * 4] = (Math.random() * 2 - 1) * R; a[i * 4 + 1] = (Math.random() * 2 - 1) * R; a[i * 4 + 2] = Math.random(); a[i * 4 + 3] = Math.random(); }
-  grass.geometry.setAttribute('aOff', new THREE.InstancedBufferAttribute(a, 4)); grass.geometry.instanceCount = n; grass.userData.u.uR.value = R;
+  grass.geometry.setAttribute('aOff', new THREE.InstancedBufferAttribute(a, 4)); grass.geometry.instanceCount = n; grass.userData.u.uR.value = R; grass.userData.u.uFine.value = Q.grassFine ? 1 : 0;
 }
 
 // ---------------------------------------------------------------- foliage
@@ -549,14 +709,18 @@ function foliageMat(map, tint, ground) {
   };
   return m;
 }
-function chunked(geo, mat, list, opts = {}) { // list of Matrix4 with .x .z
-  const cells = new Map(), C = 140;
+function chunked(geo, mat, list, opts = {}) { // list of Matrix4 with .x .z; returns the instanced meshes
+  const cells = new Map(), C = 140, out = [];
   for (const it of list) { const k = Math.floor(it.x / C) + ',' + Math.floor(it.z / C); if (!cells.has(k)) cells.set(k, []); cells.get(k).push(it.m); }
   for (const arr of cells.values()) {
     const im = new THREE.InstancedMesh(geo, mat, arr.length); arr.forEach((m, i) => im.setMatrixAt(i, m));
-    im.castShadow = opts.cast ?? true; im.receiveShadow = true; if (opts.leaf) im.layers.set(1); im.computeBoundingSphere(); scene.add(im);
+    im.castShadow = opts.cast ?? true; im.receiveShadow = true; if (opts.leaf) im.layers.set(1); im.computeBoundingSphere(); scene.add(im); out.push(im);
   }
+  return out;
 }
+// procedural meshes that the scanned models replace, and where those models go
+const PROC = { rocks: [], ferns: [], logs: [] };
+const MODEL_SPOTS = { rock: [], fern: [], log: [] };
 const _m = new THREE.Matrix4(), _q = new THREE.Quaternion(), _s = new THREE.Vector3(), _p = new THREE.Vector3(), _e = new THREE.Euler();
 function mtx(x, y, z, ry, sc, tilt = 0) { _e.set((rng() - 0.5) * tilt, ry, (rng() - 0.5) * tilt); _q.setFromEuler(_e); _s.set(sc, sc, sc); _p.set(x, y, z); return new THREE.Matrix4().compose(_p, _q, _s); }
 
@@ -592,12 +756,13 @@ function buildFoliage() {
     new THREE.CylinderGeometry(0.07, 0.14, 3.0, 6).translate(0, 1.5, 0).rotateX(-0.8).rotateY(1).translate(0, 4.0, -0.2)]);
   const pineT = new THREE.CylinderGeometry(0.1, 0.36, 15, 8, 3).translate(0, 7.5, 0);
   [oakT, pineT].forEach(g => { const uv = g.attributes.uv; for (let i = 0; i < uv.count; i++) uv.setXY(i, uv.getX(i) * 2, uv.getY(i) * 4); });
-  const barkMat = new THREE.MeshStandardMaterial({ map: TEX.bark.map, normalMap: TEX.bark.normal, roughness: 0.95 });
-  chunked(oakT, barkMat, oak); chunked(pineT, barkMat, pine);
+  const oakBark = new THREE.MeshStandardMaterial({ map: TEX.bark.map, normalMap: TEX.bark.normal, roughness: 0.95 }), pineBark = oakBark.clone();
+  scanMat(oakBark, 'oakbark', { rep: [1, 0.8], nScale: 1.4 }); scanMat(pineBark, 'pinebark', { rep: [1.2, 1], nScale: 1.4 });
+  chunked(oakT, oakBark, oak); chunked(pineT, pineBark, pine);
   chunked(oakLeaves(), foliageMat(TEX.leaf, 0xffffff), oak, { leaf: true });
   chunked(pineLeaves(), foliageMat(TEX.needle, 0xd8e6d0), pine, { leaf: true });
   chunked(bushGeo(), foliageMat(TEX.leaf, 0xc8d8b0), bush, { cast: false, leaf: true });
-  chunked(fernGeo(), foliageMat(TEX.needle, 0xb8e070), fern, { cast: false, leaf: true });
+  PROC.ferns = chunked(fernGeo(), foliageMat(TEX.needle, 0xb8e070), fern, { cast: false, leaf: true }); MODEL_SPOTS.fern = fern;
 
   // wildflower meadows: crossed cards in six colours, clustered in patches
   { const mk = (petal, centre, n, r) => canvasTex(128, (g, S) => {
@@ -628,8 +793,9 @@ function buildFoliage() {
 // rocks (triplanar)
 function triplanarMat(map, normal, color = 0xffffff, scale = 0.25) {
   const m = new THREE.MeshStandardMaterial({ color, roughness: 0.88, vertexColors: true });
+  m.userData.tri = { value: map };
   m.onBeforeCompile = (s) => {
-    s.uniforms.tTri = { value: map }; s.uniforms.uSc = { value: scale };
+    s.uniforms.tTri = m.userData.tri; s.uniforms.uSc = { value: scale };
     s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vTP; varying vec3 vTN;')
       .replace('#include <worldpos_vertex>', `#include <worldpos_vertex>
         vec4 tpw = vec4(transformed,1.0); vec3 tpn = objectNormal;
@@ -657,6 +823,7 @@ function rockGeo(seedOff) {
 function buildRocks() {
   const geos = [rockGeo(1), rockGeo(7), rockGeo(13)], lists = [[], [], []];
   const mat = triplanarMat(TEX.rock.map, null, 0xffffff, 0.3);
+  SCAN.apply.push((on) => { mat.userData.tri.value = on && SCAN.rockC ? SCAN.rockC : TEX.rock.map; });
   for (let i = 0; i < 2600; i++) {
     const x = (rng() * 2 - 1) * (HALF - 40), z = (rng() * 2 - 1) * (HALF - 40), h = heightAt(x, z);
     if (h < -1 || Math.hypot(x, z) < 135 || pathMask(x, z) > 0.1) continue;
@@ -664,10 +831,10 @@ function buildRocks() {
     let p = 0.04 + sl * 1.5 + (x < -300 ? 0.2 : 0) + (dpd > 18 && dpd < 34 ? 0.3 : 0);
     if (rng() > p) continue;
     const sc = (0.4 + Math.pow(rng(), 3) * 3.5) * (x < -300 ? 1.8 : 1);
-    const k = i % 3; lists[k].push({ x, z, m: mtx(x, h - sc * 0.15, z, rng() * 6.28, sc, 0.4) });
+    const k = i % 3, it = { x, z, m: mtx(x, h - sc * 0.15, z, rng() * 6.28, sc, 0.4) }; lists[k].push(it); MODEL_SPOTS.rock.push(it);
     if (sc > 0.9) addCollider(x, z, sc * 0.9);
   }
-  geos.forEach((g, k) => chunked(g, mat, lists[k]));
+  geos.forEach((g, k) => PROC.rocks.push(...chunked(g, mat, lists[k])));
 }
 
 // ---------------------------------------------------------------- ground detail: fallen logs, stumps, mushrooms
@@ -692,12 +859,77 @@ function buildGroundDetail() {
     else if (r < 0.2) { stumps.push({ x, z, m: mtx(x, h - 0.05, z, rng() * 6.28, 0.7 + rng() * 0.8) }); addCollider(x, z, 0.5); }
     else for (let k = 0, n = 3 + (rng() * 5 | 0); k < n; k++) { const mx = x + (rng() - 0.5) * 1.4, mz = z + (rng() - 0.5) * 1.4; (rng() < 0.5 ? red : brown).push({ x: mx, z: mz, m: mtx(mx, heightAt(mx, mz) - 0.01, mz, rng() * 6.28, 0.7 + rng() * 1.1) }); }
   }
-  chunked(logG, bark, logs); chunked(stumpG, bark, stumps);
+  PROC.logs = chunked(logG, bark, logs); MODEL_SPOTS.log = logs; chunked(stumpG, bark, stumps);
+  scanMat(bark, 'oakbark', { rep: [1, 1], nScale: 1.4 });
   chunked(shroom([0.75, 0.12, 0.08]), mat, red, { cast: false }); chunked(shroom([0.5, 0.33, 0.2]), mat, brown, { cast: false });
 }
 
+// ---------------------------------------------------------------- scanned models (Poly Haven, CC0; see assets/models/CREDITS.md), loaded on demand
+// They take over the procedural rocks, ferns and fallen logs at the same spots. Each variant has two LODs; every few metres of
+// camera movement the spots are re-sorted into a near (full detail) and a far (simplified) instanced mesh.
+const MODELS = { on: false, want: false, loading: null, sets: [], group: new THREE.Group(), last: new THREE.Vector2(1e9, 0) };
+const MODEL_SPECS = [
+  { kind: 'rock', files: ['rocks1', 'rocks2'], fit: (e) => ({ s: 2.3 / Math.max(e.x, e.z), y: 0.12 }), lod: 80, cull: 1e9 },
+  { kind: 'fern', files: ['fern'], fit: (e) => ({ s: 1.5 / Math.max(e.x, e.z), y: 0.03 }), lod: 30, cull: 150, plant: true },
+  { kind: 'log', files: ['log'], fit: (e) => ({ s: 4.4 / e.x, y: 0.14 }), lod: 55, cull: 1e9 },
+];
+const gltfLoader = new GLTFLoader();
+const loadGLB = (url) => new Promise((ok, err) => gltfLoader.load(url, ok, undefined, err));
+async function modelVariants(name, fit) {
+  const [a, b] = await Promise.all([loadGLB(`assets/models/${name}.glb`), loadGLB(`assets/models/${name}_lod1.glb`)]);
+  const far = new Map(); b.scene.updateMatrixWorld(true); b.scene.traverse((o) => { if (o.isMesh) far.set(o.name, o); });
+  a.scene.updateMatrixWorld(true); const out = [];
+  a.scene.traverse((o) => { if (!o.isMesh) return; const o1 = far.get(o.name) || o;
+    const g0 = o.geometry.clone().applyMatrix4(o.matrixWorld), g1 = o1.geometry.clone().applyMatrix4(o1.matrixWorld);
+    g0.computeBoundingBox(); const bb = g0.boundingBox, c = bb.getCenter(new THREE.Vector3()), e = bb.getSize(new THREE.Vector3()), f = fit(e);
+    const xf = new THREE.Matrix4().makeScale(f.s, f.s, f.s).multiply(new THREE.Matrix4().makeTranslation(-c.x, -bb.min.y - e.y * f.y, -c.z));
+    g0.applyMatrix4(xf); g1.applyMatrix4(xf); out.push({ g0, g1, m0: o.material, m1: o1.material }); });
+  return out;
+}
+function plantWind(mat) { mat.onBeforeCompile = (s) => { s.uniforms.uTime = U.time;
+  s.vertexShader = s.vertexShader.replace('#include <common>', '#include <common>\nuniform float uTime;').replace('#include <begin_vertex>', `#include <begin_vertex>
+    vec3 ip = vec3(0.0);
+    #ifdef USE_INSTANCING
+      ip = instanceMatrix[3].xyz;
+    #endif
+    float ph = ip.x*0.13 + ip.z*0.17, sw = position.y * 0.9;
+    transformed.x += (sin(uTime*1.3 + ph) * 0.12 + sin(uTime*3.7 + position.x*2.0 + ph) * 0.05) * sw; transformed.z += cos(uTime*1.1 + ph*1.3) * 0.1 * sw;`); }; }
+async function loadModels() {
+  for (const spec of MODEL_SPECS) {
+    const vars = (await Promise.all(spec.files.map((f) => modelVariants(f, spec.fit)))).flat();
+    const spots = MODEL_SPOTS[spec.kind].map((sp) => ({ x: sp.x, z: sp.z, m: sp.m, vi: Math.floor(hash2(Math.round(sp.x * 10), Math.round(sp.z * 10)) * vars.length) }));
+    const n = new Array(vars.length).fill(0); spots.forEach((sp) => n[sp.vi]++);
+    const set = { ...spec, spots, vars: vars.map((v, i) => {
+      const mk = (g, mat, near) => { const im = new THREE.InstancedMesh(g, mat, Math.max(1, n[i])); im.count = 0; im.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+        im.castShadow = !spec.plant || near; im.receiveShadow = true; if (spec.plant) im.layers.set(1); MODELS.group.add(im); return im; };
+      if (spec.plant) { plantWind(v.m0); plantWind(v.m1); }
+      v.m0.envMapIntensity = v.m1.envMapIntensity = 1;
+      return { i0: mk(v.g0, v.m0, true), i1: mk(v.g1, v.m1, false), n0: 0, n1: 0 }; }) };
+    MODELS.sets.push(set);
+  }
+  scene.add(MODELS.group);
+}
+function updateModels() {
+  if (!MODELS.on) return;
+  const cx = camera.position.x, cz = camera.position.z; if (Math.hypot(cx - MODELS.last.x, cz - MODELS.last.y) < 3) return; MODELS.last.set(cx, cz);
+  for (const set of MODELS.sets) {
+    for (const v of set.vars) v.n0 = v.n1 = 0;
+    for (const sp of set.spots) { const d = Math.hypot(sp.x - cx, sp.z - cz); if (d > set.cull) continue; const v = set.vars[sp.vi];
+      if (d < set.lod) v.i0.setMatrixAt(v.n0++, sp.m); else v.i1.setMatrixAt(v.n1++, sp.m); }
+    for (const v of set.vars) for (const [im, c] of [[v.i0, v.n0], [v.i1, v.n1]]) { im.count = c; im.instanceMatrix.needsUpdate = true; im.boundingSphere = null; im.visible = c > 0; }
+  }
+}
+async function setModels(on) {
+  MODELS.want = on;
+  if (on && !MODELS.sets.length) { try { MODELS.loading ??= loadModels(); await MODELS.loading; } catch (e) { console.warn('Scanned models failed to load', e); MODELS.loading = null; on = false; } }
+  if (MODELS.want !== on) return;
+  MODELS.on = on && MODELS.sets.length > 0; MODELS.group.visible = MODELS.on; MODELS.last.set(1e9, 0);
+  for (const list of Object.values(PROC)) list.forEach((m) => { m.visible = !MODELS.on; });
+  if (MODELS.on) updateModels();
+}
+
 // ---------------------------------------------------------------- town
-const G = { stone: [], plaster: [], roof: [], wood: [], window: [], cloth: [], dark: [], metal: [] };
+const G = { stone: [], plaster: [], roof: [], roofClay: [], wood: [], window: [], cloth: [], dark: [], metal: [] };
 const obbs = [];
 const circles = [];
 function prep(g, color, m) {
@@ -727,7 +959,8 @@ function gableRoof(W, D, Rh, ov, m, roofCol, gableCol) {
   for (const sgn of [1, -1]) {
     const ze = sgn > 0 ? z1 : z0;
     const P = sgn > 0 ? [[x0, yE, ze], [x1, yE, ze], [x1, Rh, 0], [x0, Rh, 0]] : [[x1, yE, ze], [x0, yE, ze], [x0, Rh, 0], [x1, Rh, 0]];
-    G.roof.push(prep(quadGeo(P, [[0, 0], [(x1 - x0) / 2, 0], [(x1 - x0) / 2, sl / 2], [0, sl / 2]]), roofCol, m));
+    // red and brown roofs get clay tiles in the scanned set, grey ones slate
+    (roofCol[0] > roofCol[2] + 0.1 ? G.roofClay : G.roof).push(prep(quadGeo(P, [[0, 0], [(x1 - x0) / 2, 0], [(x1 - x0) / 2, sl / 2], [0, sl / 2]]), roofCol, m));
     const Pu = P.map(p => [p[0], p[1] - t, p[2]]); G.dark.push(prep(quadGeo([Pu[1], Pu[0], Pu[3], Pu[2]], [[0, 0], [1, 0], [1, 1], [0, 1]]), [0.25, 0.2, 0.16], m));
   }
   for (const sx of [-1, 1]) { const x = sx * W / 2; const P = sx > 0 ? [[x, 0, D / 2], [x, 0, -D / 2], [x, Rh * (1 - 0.02), 0]] : [[x, 0, -D / 2], [x, 0, D / 2], [x, Rh * 0.98, 0]];
@@ -910,6 +1143,7 @@ function buildPond() {
   const hull = new THREE.SphereGeometry(1, 20, 10, 0, Math.PI * 2, Math.PI / 2, Math.PI / 2).scale(0.95, 0.55, 2.6); const hu = hull.attributes.uv; for (let i = 0; i < hu.count; i++) hu.setXY(i, hu.getX(i) * 3, hu.getY(i) * 1);
   const boatMat = new THREE.MeshStandardMaterial({ map: TEX.wood.map, normalMap: TEX.wood.normal, roughness: 0.8, side: THREE.DoubleSide, color: 0xb0a090 });
   const seat = new THREE.MeshStandardMaterial({ map: TEX.wood.map, roughness: 0.8, color: 0x8a7060 });
+  scanMat(boatMat, 'planks', { rep: [0.7, 0.7] }); scanMat(seat, 'planks', { rep: [0.5, 0.5] });
   { const g = new THREE.Group(); const hm = new THREE.Mesh(hull, boatMat); hm.castShadow = hm.receiveShadow = true; g.add(hm);
     for (const z of [-1, 0.6]) { const sm = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.08, 0.35), seat); sm.position.set(0, -0.12, z); sm.castShadow = true; g.add(sm); }
     g.position.set(x1 - 3, 0.15, pz + 4.2); g.rotation.y = 1.35; scene.add(g); boats.push(g); }
@@ -925,13 +1159,41 @@ function buildPond() {
     if (heightAt(x, z) > -0.6) continue; const m = new THREE.Mesh(new THREE.CircleGeometry(0.28 + rng() * 0.22, 14, 0, 5.6), pad); m.rotation.x = -Math.PI / 2; m.rotation.z = rng() * 6; m.position.set(x, 0.03, z); m.layers.set(1); scene.add(m); }
   // boulders on the bank handled by buildRocks
 }
+// Half-timbered walls with scanned textures: the procedural timber map still decides where the beams are
+// (a mask derived from it); plaster and beam wood come from the scanned sets.
+function timberScan(mat) {
+  const src = TEX.timber.map.image, S = src.width, md = new Uint8Array(S * S * 4);
+  for (let k = 0; k < S * S; k++) { const l = (src.data[k * 4] * 0.3 + src.data[k * 4 + 1] * 0.59 + src.data[k * 4 + 2] * 0.11) / 255; md[k * 4] = md[k * 4 + 1] = md[k * 4 + 2] = clamp((0.42 - l) / 0.12) * 255; md[k * 4 + 3] = 255; }
+  const mask = dataTex(md, S, false), tu = { tBeamMask: { value: mask }, tBeamC: { value: null }, tBeamN: { value: null }, tBeamM: { value: null }, uPRep: { value: new THREE.Vector2(1.5, 1.4) } };
+  mat.onBeforeCompile = (sh) => { Object.assign(sh.uniforms, tu);
+    sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nuniform sampler2D tBeamMask, tBeamC, tBeamN, tBeamM; uniform vec2 uPRep; float gBeam = 0.0;')
+      .replace('#include <map_fragment>', `#ifdef SCAN_TIMBER
+        vec2 bUv = vMapUv / uPRep; gBeam = texture2D(tBeamMask, bUv).r;
+        vec3 pc = texture2D(map, vMapUv).rgb, bc = texture2D(tBeamC, bUv * vec2(2.0, 1.6)).rgb * vec3(0.62, 0.5, 0.4);
+        diffuseColor.rgb *= mix(pc * 1.08, bc, gBeam);
+      #else
+        #include <map_fragment>
+      #endif`)
+      .replace('#include <color_fragment>', '#if defined(USE_COLOR)\n diffuseColor.rgb *= mix(vColor, vec3(1.0), gBeam);\n#endif')
+      .replace('texture2D( roughnessMap, vRoughnessMapUv )', 'mix(texture2D( roughnessMap, vRoughnessMapUv ), texture2D(tBeamM, vMapUv / uPRep * vec2(2.0, 1.6)), gBeam)')
+      .replace('texture2D( normalMap, vNormalMapUv ).xyz', 'mix(texture2D( normalMap, vNormalMapUv ).xyz, texture2D(tBeamN, vMapUv / uPRep * vec2(2.0, 1.6)).xyz, gBeam)'); };
+  const proc = { map: mat.map, normalMap: mat.normalMap, normalScale: mat.normalScale.clone() };
+  SCAN.apply.push((on) => {
+    if (on) { const r = tu.uPRep.value; mat.map = scanTex('plaster', 'c', r.x, r.y); mat.normalMap = scanTex('plaster', 'n', r.x, r.y); mat.roughnessMap = scanTex('plaster', 'm', r.x, r.y);
+      tu.tBeamC.value = SCAN.tex.beam.c; tu.tBeamN.value = SCAN.tex.beam.n; tu.tBeamM.value = SCAN.tex.beam.m; mat.normalScale.set(1, 1); mat.roughness = 1; mat.defines = { ...mat.defines, SCAN_TIMBER: '' }; }
+    else { Object.assign(mat, { map: proc.map, normalMap: proc.normalMap, roughnessMap: null }); mat.normalScale.copy(proc.normalScale); mat.roughness = 0.9; if (mat.defines) delete mat.defines.SCAN_TIMBER; }
+    mat.needsUpdate = true;
+  });
+}
 function buildTownMeshes() {
   const mk = (list, mat) => { if (!list.length) return; const g = mergeGeometries(list); g.computeBoundingSphere(); const ms = new THREE.Mesh(g, mat); ms.castShadow = ms.receiveShadow = true; scene.add(ms); return ms; };
   const std = (o) => new THREE.MeshStandardMaterial(Object.assign({ vertexColors: true, roughness: 0.9 }, o));
-  mk(G.stone, std({ map: TEX.wall.map, normalMap: TEX.wall.normal, normalScale: new THREE.Vector2(1.2, 1.2) }));
-  mk(G.plaster, std({ map: TEX.timber.map, normalMap: TEX.timber.normal, normalScale: new THREE.Vector2(0.8, 0.8) }));
-  mk(G.roof, std({ map: TEX.roof.map, normalMap: TEX.roof.normal, side: THREE.DoubleSide, roughness: 0.8 }));
-  mk(G.wood, std({ map: TEX.wood.map, normalMap: TEX.wood.normal, roughness: 0.85 }));
+  const stone = std({ map: TEX.wall.map, normalMap: TEX.wall.normal, normalScale: new THREE.Vector2(1.2, 1.2) }); mk(G.stone, stone); scanMat(stone, 'stone', { rep: [0.8, 0.8], nScale: 1.3 });
+  const plaster = std({ map: TEX.timber.map, normalMap: TEX.timber.normal, normalScale: new THREE.Vector2(0.8, 0.8) }); mk(G.plaster, plaster); timberScan(plaster);
+  const roofM = () => std({ map: TEX.roof.map, normalMap: TEX.roof.normal, side: THREE.DoubleSide, roughness: 0.8 });
+  const slate = roofM(), clay = roofM(); mk(G.roof, slate); mk(G.roofClay, clay);
+  scanMat(slate, 'slate', { tint: 2.3, nScale: 1.2 }); scanMat(clay, 'clay', { tint: 2.2, nScale: 1.2 });
+  const wood = std({ map: TEX.wood.map, normalMap: TEX.wood.normal, roughness: 0.85 }); mk(G.wood, wood); scanMat(wood, 'planks', { rep: [0.6, 0.6] });
   mk(G.dark, std({ roughness: 1 }));
   mk(G.metal, std({ color: 0x2a2a2c, metalness: 0.8, roughness: 0.45 }));
   mk(G.cloth, std({ map: TEX.cloth, side: THREE.DoubleSide, roughness: 1 }));
@@ -1274,14 +1536,16 @@ const GODRAY_FRAG = (n) => `uniform sampler2D tDiffuse; uniform vec2 uSun; unifo
     fl += vec3(0.3, 0.5, 0.4) * smoothstep(0.075, 0.05, r2) * 0.16;
     fl += vec3(0.35, 0.3, 0.2) * smoothstep(0.05, 0.0, r3) * 0.2;
     gl_FragColor = vec4(base.rgb + acc * (1.0 - 0.55 * smoothstep(0.1, 1.4, dist)) + fl * vis * onS * uInt * 2.0, base.a); }`;
+const pixelRatio = () => Math.min(devicePixelRatio, Q.pr) * Q.scale * renderScale;
 function resizeComposer() {
-  const pr = Math.min(devicePixelRatio, Q.pr) * renderScale; renderer.setPixelRatio(pr); renderer.setSize(innerWidth, innerHeight, false);
+  const pr = pixelRatio(); renderer.setPixelRatio(pr); renderer.setSize(innerWidth, innerHeight, false);
   composer.setPixelRatio(pr); composer.setSize(innerWidth, innerHeight);
   if (gradePass) gradePass.uniforms.uRes.value.set(innerWidth * pr, innerHeight * pr);
 }
 function buildComposer() {
-  const pr = Math.min(devicePixelRatio, Q.pr) * renderScale; renderer.setPixelRatio(pr); renderer.setSize(innerWidth, innerHeight, false);
-  const rt = new THREE.WebGLRenderTarget(innerWidth * pr, innerHeight * pr, { type: THREE.HalfFloatType, samples: Q.msaa });
+  const pr = pixelRatio(); renderer.setPixelRatio(pr); renderer.setSize(innerWidth, innerHeight, false);
+  const msaa = Math.min(Q.msaa, renderer.capabilities.maxSamples);
+  const rt = new THREE.WebGLRenderTarget(innerWidth * pr, innerHeight * pr, { type: THREE.HalfFloatType, samples: msaa });
   if (composer) composer.dispose();
   composer = new EffectComposer(renderer, rt); composer.setPixelRatio(pr); composer.setSize(innerWidth, innerHeight);
   composer.addPass(new RenderPass(scene, camera));
@@ -1298,9 +1562,10 @@ function buildComposer() {
   godPass = null;
   if (Q.rays) { godPass = new ShaderPass({ uniforms: { tDiffuse: { value: null }, uSun: { value: new THREE.Vector2(0.5, 0.5) }, uInt: { value: 0 }, uAspect: { value: innerWidth / innerHeight } },
     vertexShader: 'varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }', fragmentShader: GODRAY_FRAG(Q.rays) }); composer.addPass(godPass); }
-  bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.3, 0.6, 0.9); composer.addPass(bloom);
+  bloom = null; if (Q.bloom) { bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.3, 0.6, 0.9); composer.addPass(bloom); }
   composer.addPass(new OutputPass());
-  if (!Q.msaa) composer.addPass(new SMAAPass(innerWidth * pr, innerHeight * pr));
+  if (!msaa) composer.addPass(new SMAAPass(innerWidth * pr, innerHeight * pr));
+  gradePass = null; if (!Q.grade) return;
   gradePass = new ShaderPass({ uniforms: { tDiffuse: { value: null }, uTime: { value: 0 }, uRes: { value: new THREE.Vector2(innerWidth * pr, innerHeight * pr) } }, vertexShader: 'varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0); }',
     fragmentShader: `uniform sampler2D tDiffuse; uniform float uTime; uniform vec2 uRes; varying vec2 vUv;
       float hh(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233)))*43758.5453); }
@@ -1328,13 +1593,15 @@ function updateGodRays() {
   godPass.uniforms.uAspect.value = innerWidth / innerHeight;
   godPass.uniforms.uInt.value = front ? 0.5 * up : 0;
 }
-function applyQuality(name) {
-  Q = QUALITY[name]; scene.fog.density = Q.dist;
-  if (grass) setGrassCount();
-  if (sun) { sun.shadow.mapSize.set(Q.shadow, Q.shadow); if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; } }
-  if (water) { /* reflection resolution fixed at build */ }
-  buildComposer();
+function applyShadow() {
+  if (!sun) return; const d = Q.shadowDist, sc = sun.shadow.camera, size = Math.min(Q.shadow, renderer.capabilities.maxTextureSize);
+  sc.left = sc.bottom = -d; sc.right = sc.top = d; sc.updateProjectionMatrix();
+  sun.shadow.mapSize.set(size, size); if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; }
 }
+function applyFog() { scene.fog.density = Q.dist; scene.fog.far = Q.hfog ? 1 : 0; }
+// apply every setting in Q that can change live (all but tex)
+function applyQ() { applyFog(); if (grass) setGrassCount(); applyShadow(); if (!Q.dynres) renderScale = 1; buildComposer(); }
+function applyQuality(name, overrides = QOVR) { QOVR = overrides; Q = resolveQ(name); applyQ(); setScan(Q.scan, scanProgress); setModels(Q.models); gfxSync(); }
 
 // ---------------------------------------------------------------- player
 const player = { pos: new THREE.Vector3(), vel: new THREE.Vector3(), yaw: 0, pitch: 0, onGround: true, bob: 0, stepPhase: 0 };
@@ -1414,7 +1681,7 @@ function pollPad(dt) {
 // touch: floating stick on the left half, look on the right half, on-screen jump / run buttons
 const isTouch = matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0;
 const touch = { id: null, sx: 0, sy: 0, mx: 0, my: 0, lid: null, lx: 0, ly: 0, run: false };
-const onUI = (el) => el && el.closest && el.closest('button,select,input,label,a,summary,details,#card,#clock');
+const onUI = (el) => el && el.closest && el.closest('button,select,input,label,a,summary,details,#card,#clock,#gfx');
 const stick = $('stick'), knob = $('knob');
 function showStick(x, y, on) { stick.style.left = x + 'px'; stick.style.top = y + 'px'; stick.classList.toggle('on', on); knob.style.transform = 'translate(-50%,-50%)'; }
 addEventListener('touchstart', (e) => { if (!started) return; for (const t of e.changedTouches) {
@@ -1520,7 +1787,8 @@ function updateHUD(dt, fps) {
   const [n, sub] = zoneOf(player.pos);
   if (n !== zoneName) { zoneName = n; $('zname').textContent = n; $('zsub').textContent = sub; $('zone').style.opacity = 1; zoneT = 4.5; }
   if (zoneT > 0) { zoneT -= dt; if (zoneT <= 0) $('zone').style.opacity = 0.0; }
-  $('stats').textContent = `${pad.on ? '\u{1F3AE} ' : ''}${fps.toFixed(0)} fps · ${$('quality').value}${renderScale < 0.99 ? ' · ' + Math.round(renderScale * 100) + '%' : ''}`;
+  $('stats').textContent = `${pad.on ? '\u{1F3AE} ' : ''}${fps.toFixed(0)} fps · ${$('quality').value}${Object.keys(QOVR).length ? '*' : ''}${renderScale < 0.99 ? ' · ' + Math.round(renderScale * 100) + '%' : ''}`;
+  if (!gfxEl.hidden && $('gfxfps')) $('gfxfps').textContent = `${fps.toFixed(0)} fps · ${canvas.width}×${canvas.height}`;
 }
 
 // ---------------------------------------------------------------- loop
@@ -1529,6 +1797,7 @@ const _snap = new THREE.Vector3();
 let lowN = 0, highN = 0;
 function adaptScale() { // dynamic resolution: trade pixels for frame rate, recover when there is headroom
   if (document.hidden || window.__profNoAdapt) return;
+  if (!Q.dynres) return;
   if (fps < 40) { lowN++; highN = 0; } else if (fps > 57) { highN++; lowN = 0; } else { lowN = highN = 0; }
   if (lowN >= 4 && renderScale > 0.55) { renderScale = Math.max(0.55, renderScale - 0.1); resizeComposer(); lowN = 0; }
   else if (highN >= 24 && renderScale < 1) { renderScale = Math.min(1, renderScale + 0.05); resizeComposer(); highN = 0; }
@@ -1544,7 +1813,7 @@ function step(now) {
   if (started) updatePlayer(dt); else { const a = t * 0.03; camera.position.set(150 + Math.cos(a) * 30, groundAt(150, 0) + 14, Math.sin(a) * 30); camera.lookAt(0, 22, -20); }
   updateEnv();
   // shadow camera follows the player, snapped to texels
-  const ts = 190 / Q.shadow; _snap.set(Math.round(camera.position.x / ts) * ts, Math.round(camera.position.y / ts) * ts, Math.round(camera.position.z / ts) * ts);
+  const ts = 2 * Q.shadowDist / sun.shadow.mapSize.x; _snap.set(Math.round(camera.position.x / ts) * ts, Math.round(camera.position.y / ts) * ts, Math.round(camera.position.z / ts) * ts);
   sun.target.position.copy(_snap); sun.position.copy(_snap).addScaledVector(sunDir.y > -0.05 ? sunDir : _p.copy(sunDir).negate(), 420); sun.target.updateMatrixWorld();
   grass.userData.u.uCam.value.copy(camera.position); grass.userData.u.uPlayer.value.set(player.pos.x, 0, player.pos.z);
   clouds.position.copy(camera.position);
@@ -1554,7 +1823,8 @@ function step(now) {
   stars.position.copy(camera.position); stars.material.uniforms.uPx.value = renderer.getPixelRatio();
   moon.position.copy(camera.position).addScaledVector(_p.copy(sunDir).negate(), 3400); moon.lookAt(camera.position);
   boats.forEach((b, i) => { b.position.y = 0.12 + Math.sin(t * 1.1 + i) * 0.07; b.rotation.z = Math.sin(t * 0.9 + i * 2) * 0.05; b.rotation.x = Math.sin(t * 0.7 + i) * 0.03; });
-  gradePass.uniforms.uTime.value = t;
+  if (gradePass) gradePass.uniforms.uTime.value = t;
+  updateModels();
   renderer.shadowMap.needsUpdate = true;
   composer.render();
   fpsAcc += dt; fpsN++; statT += dt; if (statT > 0.5) { fps = fpsN / fpsAcc; fpsAcc = 0; fpsN = 0; statT = 0; if (started) { updateHUD(0, fps); adaptScale(); } }
@@ -1562,7 +1832,75 @@ function step(now) {
 }
 addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); if (composer) resizeComposer(); });
 $('tod').addEventListener('input', (e) => { tod = +e.target.value; updateSun(); });
-$('quality').addEventListener('change', (e) => { try { localStorage.setItem('haven-q', e.target.value); } catch {} applyQuality(e.target.value); });
+$('quality').addEventListener('change', (e) => setPreset(e.target.value));
+function setPreset(name) { $('quality').value = name; try { localStorage.setItem('haven-q', name); localStorage.removeItem('haven-opts'); } catch {} applyQuality(name, {}); }
+
+// ---------------------------------------------------------------- graphics panel (O key, or GRAPHICS on the title card): every feature, live
+const onoff = (v) => (v ? 'On' : 'Off');
+const GFX = [
+  { h: 'Resolution' },
+  { k: 'scale', n: 'Render scale', v: [0.5, 0.75, 1, 1.25, 1.5, 2], f: (v) => (v === 1 ? 'Native' : v < 1 ? `${v * 100}%` : `${v}× supersampled`) },
+  { k: 'pr', n: 'Pixel-ratio cap', v: [1, 1.25, 1.5, 2, 4], f: (v) => (v >= 4 ? 'None' : `${v}×`), t: 'High-DPI screens render at most this many pixels per CSS pixel before the render scale.' },
+  { k: 'msaa', n: 'Anti-aliasing', v: [0, 2, 4, 8], f: (v) => (v ? `${v}× MSAA` : 'SMAA') },
+  { k: 'dynres', n: 'Adaptive resolution', v: [true, false], f: onoff, t: 'Drops the render scale when the frame rate falls under 40 fps.' },
+  { h: 'Assets' },
+  { k: 'scan', n: 'Surface textures', v: ['off', '1k', '2k'], f: (v) => ({ off: 'Procedural', '1k': 'Scanned 1K', '2k': 'Scanned 2K' })[v], t: 'Photo-scanned CC0 PBR sets from Poly Haven for ground, walls, roofs, wood and bark (43 MB download).' },
+  { k: 'models', n: 'Scanned rocks, ferns, logs', v: [true, false], f: onoff, t: 'Photo-scanned models with two levels of detail (12 MB download).' },
+  { h: 'Lighting' },
+  { k: 'shadow', n: 'Shadow map', v: [1024, 2048, 4096, 8192], f: (v) => `${v}²` },
+  { k: 'shadowDist', n: 'Shadow distance', v: [60, 95, 150, 220], f: (v) => `${v} m`, t: 'Area covered by the shadow map around you; wider is softer per texel.' },
+  { k: 'ao', n: 'Ambient occlusion', v: [true, false], f: onoff },
+  { k: 'aoSamples', n: 'AO samples', v: [8, 12, 16, 24, 32] },
+  { k: 'rays', n: 'Sun shafts & flare', v: [0, 20, 32, 48, 64, 96], f: (v) => (v ? `${v} taps` : 'Off') },
+  { h: 'Vegetation' },
+  { k: 'grass', n: 'Grass blades', v: [0, 90000, 220000, 400000, 700000, 1000000, 1400000, 2000000], f: (v) => (!v ? 'Off' : v >= 1e6 ? `${v / 1e6}M` : `${v / 1000}k`) },
+  { k: 'R', n: 'Grass distance', v: [38, 52, 64, 82, 110, 140], f: (v) => `${v} m` },
+  { k: 'grassFine', n: 'Grass style', v: [true, false], f: (v) => (v ? 'Fine' : 'Classic'), t: 'Fine: thinner blades with per-blade colour; looks best with 1M+ blades.' },
+  { h: 'Atmosphere & post' },
+  { k: 'hfog', n: 'Height fog', v: [true, false], f: onoff, t: 'Haze that thickens in the valley and thins with altitude.' },
+  { k: 'dist', n: 'Haze density', v: [0.0003, 0.00045, 0.00055, 0.00065, 0.0008, 0.0011], f: (v) => ({ 0.0003: 'Very clear', 0.00045: 'Clear', 0.00055: 'Light', 0.00065: 'Medium', 0.0008: 'Hazy', 0.0011: 'Thick' })[v] },
+  { k: 'bloom', n: 'Bloom', v: [true, false], f: onoff },
+  { k: 'grade', n: 'Grade, sharpen, vignette', v: [true, false], f: onoff },
+];
+const gfxEl = $('gfx');
+function gfxBuild() {
+  const names = { low: 'Low', medium: 'Medium', high: 'High', ultra: 'Ultra', max: 'Max' };
+  gfxEl.innerHTML = `<div class="gh"><b>Graphics</b><button id="gfxx" aria-label="Close">&times;</button></div>
+    <div class="grow"><label for="gfxp">Preset</label><select id="gfxp">${Object.keys(QUALITY).map((k) => `<option value="${k}">${names[k]}</option>`).join('')}</select></div>
+    <div id="gfxmod" class="gnote"></div>
+    ${GFX.map((o) => o.h ? `<div class="gsec">${o.h}</div>` : `<div class="grow"${o.t ? ` title="${o.t}"` : ''}><label for="g_${o.k}">${o.n}</label><select id="g_${o.k}">${o.v.map((v, i) => `<option value="${i}">${o.f ? o.f(v) : v}</option>`).join('')}</select></div>`).join('')}
+    <div class="grow"><button id="gfxreset">Reset to preset</button><span id="gfxst" class="gnote"></span></div>
+    <div id="gfxfps" class="gnote"></div><div class="gnote">Changes apply live. P opens the profiler for per-pass GPU timings.</div>`;
+  $('gfxx').onclick = () => gfxToggle(false);
+  $('gfxp').onchange = (e) => setPreset(e.target.value);
+  $('gfxreset').onclick = () => setPreset($('quality').value);
+  for (const o of GFX) if (o.k) $('g_' + o.k).onchange = (e) => gfxSet(o.k, o.v[+e.target.value]);
+  gfxEl.onkeydown = (e) => e.stopPropagation();
+}
+function gfxSync() {
+  if (!gfxEl.firstChild) return;
+  $('gfxp').value = $('quality').value;
+  for (const o of GFX) if (o.k) { let i = o.v.indexOf(Q[o.k]); if (i < 0) i = o.v.reduce((b, v, j) => (Math.abs(v - Q[o.k]) < Math.abs(o.v[b] - Q[o.k]) ? j : b), 0); $('g_' + o.k).value = i; }
+  const n = Object.keys(QOVR).length; $('gfxmod').textContent = n ? `${n} setting${n > 1 ? 's' : ''} changed from the preset` : 'Preset values';
+}
+function gfxSet(k, v) {
+  const base = QUALITY[$('quality').value][k]; if (v === base) delete QOVR[k]; else QOVR[k] = v; Q[k] = v;
+  try { localStorage.setItem('haven-opts', JSON.stringify(QOVR)); } catch {}
+  if (k === 'scan') setScan(v, scanProgress);
+  else if (k === 'models') { $('gfxst').textContent = v ? 'Loading models…' : ''; setModels(v).then(() => { $('gfxst').textContent = ''; }); }
+  else if (k === 'shadow' || k === 'shadowDist') applyShadow();
+  else if (k === 'grass' || k === 'R' || k === 'grassFine') setGrassCount();
+  else if (k === 'hfog' || k === 'dist') applyFog();
+  else { if (k === 'dynres' && !v) renderScale = 1; buildComposer(); }
+  gfxSync();
+}
+function scanProgress(p) { const el = $('gfxst'); if (el) el.textContent = p < 1 ? `Loading textures ${Math.round(p * 100)}%` : ''; }
+function gfxToggle(v = gfxEl.hidden) {
+  if (v && !gfxEl.firstChild) gfxBuild();
+  gfxEl.hidden = !v; if (v) { gfxSync(); if (document.pointerLockElement) document.exitPointerLock?.(); }
+}
+$('gfxbtn').addEventListener('click', () => gfxToggle());
+addEventListener('keydown', (e) => { if (e.code === 'KeyO' && !e.repeat) gfxToggle(); });
 function defaultQuality() { const small = Math.min(screen.width, screen.height) < 900;
   if (isTouch && small) return (navigator.deviceMemory || 4) >= 6 && (navigator.hardwareConcurrency || 4) >= 8 ? 'medium' : 'low'; return 'high'; }
 $('quality').value = defaultQuality();
@@ -1580,7 +1918,7 @@ document.addEventListener('visibilitychange', () => { if (AC) { if (document.hid
 // ---------------------------------------------------------------- boot
 (async function boot() {
   try {
-    Q = QUALITY[$('quality').value];
+    Q = resolveQ($('quality').value);
     await status('Shaping the land…', 0.05); buildHeights();
     TS = Q.tex; await status('Painting materials…', 0.25); buildTextures();
     await status('Laying roads and shorelines…', 0.45); buildMaskBase();
@@ -1588,7 +1926,9 @@ document.addEventListener('visibilitychange', () => { if (AC) { if (document.hid
     await status('Planting the Thornwood…', 0.65); const trees = buildFoliage(); buildRocks(); buildGroundDetail();
     finalizeMask();
     await status('Building terrain and water…', 0.8); buildTerrain(); buildTownMeshes(); buildBanners(poles); buildGrass(); buildSky(); buildPeople(); buildFauna();
-    applyQuality($('quality').value); updateSun();
+    applyQ(); updateSun();
+    if (Q.scan !== 'off') { await status('Loading scanned textures…', 0.82); await setScan(Q.scan, (p) => { $('bar').firstElementChild.style.width = (82 + p * 6) + '%'; }); }
+    if (Q.models) { await status('Loading scanned models…', 0.88); await setModels(true); }
     if (hotData?.pos) { player.pos.fromArray(hotData.pos); player.yaw = hotData.yaw; tod = hotData.tod; $('tod').value = tod; updateSun(); } else teleport(0);
     await status('Compiling shaders…', 0.92);
     renderer.shadowMap.needsUpdate = true; composer.render();
@@ -1601,7 +1941,7 @@ document.addEventListener('visibilitychange', () => { if (AC) { if (document.hid
 })();
 window.__dbg = { flowers: () => FLOWER_SPOTS, groundAt, step: (n) => { for (let i = 0; i < n; i++) step(performance.now()); }, teleport, player, camera, people: () => people, WG, pad, pollPad, setStarted: (v) => { started = v; }, setTod: (v) => { tod = v; $('tod').value = v; updateSun(); }, applyQuality };
 // Frame-time benchmark hook (bench/run.mjs). stepRaw is captured here, before the profiler below wraps step(), so the benchmark times the game frame alone.
-Object.assign(window.__dbg, { stepRaw: step, keys, renderer, places: PLACES });
+Object.assign(window.__dbg, { stepRaw: step, keys, renderer, places: PLACES, modelSpots: MODEL_SPOTS, setScan, setModels, gfxSet });
 
 // ---------------------------------------------------------------- PWA: install prompt + offline cache
 let deferredInstall = null;
